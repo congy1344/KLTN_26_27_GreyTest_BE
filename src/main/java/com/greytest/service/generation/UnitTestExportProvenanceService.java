@@ -1,7 +1,10 @@
 package com.greytest.service.generation;
 
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -15,6 +18,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.MethodReferenceExpr;
 import com.greytest.dto.GenerationProgressStage;
 import com.greytest.dto.agent.GenerationContextDtos.UnitTestContextDto;
 import com.greytest.dto.agent.GenerationResponseDtos.GeneratedUnitTestDto;
@@ -25,8 +32,7 @@ import com.greytest.service.agent.AIAgentService;
 import com.greytest.service.agent.GenerationSourceFingerprint;
 
 /**
- * Xác minh lại provenance chỉ cho bản export khi checkpoint chứng minh dependency còn nguyên.
- * Metadata mới ghi nhận lần xác minh hiện tại; lịch sử generation và entity trong CSDL không bị sửa.
+ * Xác minh provenance khi áp dụng source và khi xuất Unit Test.
  */
 @Service
 public class UnitTestExportProvenanceService {
@@ -110,13 +116,8 @@ public class UnitTestExportProvenanceService {
                 var currentOutput = fingerprints.outputFingerprint(output, sourceRoot, context);
                 if (!currentOutput.reusable() || !currentOutput.value().equals(envelope.path("outputFingerprint").asText())) continue;
                 agent.validateSnapshotOutput(GenerationProgressStage.UNIT_TEST, projectId, context, output, sourceRoot);
-                String metadata = GenerationSourceFingerprint.capture(sourceRoot, context.classes());
-                String audit = historicalMetadata.replace(GenerationSourceFingerprint.PREFIX, ORIGINAL_PREFIX)
-                        + "// GREYTEST_REVALIDATED_V1 applied_update=" + checkpoint.updateId()
-                        + " input=" + currentInput.value() + " output=" + currentOutput.value() + "\n";
-                String prepared = GenerationSourceFingerprint.attach(withMethodAudit(source, test, audit), metadata);
-                if (!ast(prepared).equals(ast(source))) throw new IllegalArgumentException("Export revalidation changed test code");
-                GenerationSourceFingerprint.alignToSourceRoot(List.of(prepared), sourceRoot);
+                String prepared = stamp(test, sourceRoot, context, historicalMetadata, checkpoint.updateId(),
+                        currentInput.value(), currentOutput.value());
                 UnitTest copy = new UnitTest();
                 BeanUtils.copyProperties(test, copy);
                 copy.setSourceCode(prepared);
@@ -136,6 +137,121 @@ public class UnitTestExportProvenanceService {
         throw new IllegalArgumentException("Unit Test " + test.getTestClassName() + "#" + test.getTestMethodName()
                 + " (Test Case " + caseLabel + ") được sinh từ phiên bản source cũ và không xác minh lại được với source hiện tại."
                 + " Hãy sinh lại Unit Test cho Test Case này.", lastFailure);
+    }
+
+    /** Chỉ cập nhật entity sau khi đối chiếu nguồn cũ, dependency hai revision và validator tĩnh. */
+    void revalidateRetained(Long projectId, long updateId, UnitTest test, Path base, Path active, Path activeWorkspace) {
+        String source = test.getSourceCode();
+        if (source == null || !source.contains(GenerationSourceFingerprint.PREFIX)) return;
+        String history = GenerationSourceFingerprint.aggregate(List.of(source));
+        if (history.contains(GenerationSourceFingerprint.UNVERIFIED)) return;
+        try {
+            GenerationSourceFingerprint.alignToSourceRoot(List.of(source), activeWorkspace);
+            return;
+        } catch (IllegalArgumentException changed) {
+            // Không nối lịch sử qua một revision trung gian chưa từng được xác minh.
+            GenerationSourceFingerprint.alignToSourceRoot(List.of(source), base);
+        }
+        var ids = Set.of(test.getTestCaseId());
+        var before = (UnitTestContextDto) agent.snapshotContext(GenerationProgressStage.UNIT_TEST, projectId, ids, base);
+        var after = (UnitTestContextDto) agent.snapshotContext(GenerationProgressStage.UNIT_TEST, projectId, ids, active);
+        var oldInput = fingerprints.fingerprint("unit-test", before, base);
+        var input = fingerprints.fingerprint("unit-test", after, active);
+        if (!input.value().equals(oldInput.value()) || !comparableInput(input)) return;
+
+        var output = new UnitTestResponseDto(List.of(new GeneratedUnitTestDto(test.getTestCaseId(),
+                test.getTestClassName(), test.getTestMethodName(), test.getPackageName(), test.getGenerationType(), retainedFingerprintSource(test))));
+        var oldOutput = fingerprints.outputFingerprint(output, base, before);
+        var newOutput = fingerprints.outputFingerprint(output, active, after);
+        if (!newOutput.reusable() || !oldOutput.reusable() || !newOutput.value().equals(oldOutput.value())) return;
+        if (after.classes().isEmpty()) throw new IllegalArgumentException("Missing target classes");
+        // Context của validator dùng đường dẫn từ gốc lưu trữ, kể cả lớp thư mục bọc ngoài ZIP.
+        agent.validateExistingUnitTest(projectId, test, activeWorkspace);
+        String prepared = stamp(test, active, after, history, updateId, input.value(), newOutput.value());
+        if (!active.equals(activeWorkspace)) {
+            prepared = GenerationSourceFingerprint.alignToSourceRoot(List.of(prepared), activeWorkspace).get(0);
+        }
+        test.setSourceCode(prepared);
+    }
+
+    /** Chỉ thu gọn bản dùng để so fingerprint; validator và bước gắn dấu vẫn đọc nguyên file. */
+    private String retainedFingerprintSource(UnitTest test) {
+        String source = test.getSourceCode();
+        CompilationUnit unit;
+        try {
+            unit = parse(source);
+        } catch (IllegalArgumentException invalid) {
+            return source;
+        }
+        var owners = unit.getTypes().stream().filter(type -> type.getNameAsString().equals(test.getTestClassName())).toList();
+        if (owners.size() != 1) return source;
+        var owner = owners.get(0);
+        var targets = owner.getMethodsByName(test.getTestMethodName());
+        if (targets.size() != 1) return source;
+
+        var lifecycle = Set.of("BeforeEach", "BeforeAll", "AfterEach", "AfterAll", "Before", "After");
+        var testAnnotations = Set.of("Test", "ParameterizedTest", "RepeatedTest");
+        Set<MethodDeclaration> retained = Collections.newSetFromMap(new IdentityHashMap<>());
+        var pending = new ArrayDeque<Node>();
+        for (var member : owner.getMembers()) {
+            if (!(member instanceof MethodDeclaration method)) {
+                pending.add(member);
+            } else if (method == targets.get(0) || hasAnnotation(method, lifecycle)) {
+                retained.add(method);
+                pending.add(method);
+            }
+        }
+        // Lần theo cả helper của fixture; giữ mọi overload có thể khớp khi chưa biết kiểu đối số.
+        while (!pending.isEmpty()) {
+            var member = pending.remove();
+            for (var call : member.findAll(MethodCallExpr.class)) {
+                int count = call.getArguments().size();
+                for (var helper : owner.getMethodsByName(call.getNameAsString())) {
+                    var params = helper.getParameters();
+                    if ((params.size() == count || !params.isEmpty() && params.getLast().orElseThrow().isVarArgs() && count >= params.size() - 1)
+                            && !hasAnnotation(helper, testAnnotations) && retained.add(helper)) pending.add(helper);
+                }
+            }
+            for (var reference : member.findAll(MethodReferenceExpr.class)) {
+                for (var helper : owner.getMethodsByName(reference.getIdentifier())) {
+                    if (!hasAnnotation(helper, testAnnotations) && retained.add(helper)) pending.add(helper);
+                }
+            }
+        }
+        owner.getMembers().removeIf(member -> member instanceof MethodDeclaration method && !retained.contains(method));
+        return unit.toString();
+    }
+
+    private boolean hasAnnotation(MethodDeclaration method, Set<String> names) {
+        return method.getAnnotations().stream().anyMatch(annotation -> names.contains(annotation.getName().getIdentifier()));
+    }
+
+    /** Resolver ghi digest từng implementation ứng viên; chỉ dung nạp cảnh báo dispatch khi toàn bộ digest khớp. */
+    private boolean comparableInput(GenerationFingerprintService.Fingerprint input) {
+        if (input.reusable()) return true;
+        try {
+            var problems = json.readTree(input.provenance()).path("problems");
+            if (!problems.isArray() || problems.isEmpty()) return false;
+            for (var problem : problems) {
+                if (!problem.asText().startsWith("unresolved dynamic dispatch: ")) return false;
+            }
+            return true;
+        } catch (java.io.IOException invalid) {
+            return false;
+        }
+    }
+
+    /** Ghi dấu cũ ngay trên method để export nhiều case vẫn giữ đủ lịch sử. */
+    private String stamp(UnitTest test, Path root, UnitTestContextDto context, String history,
+            long updateId, String input, String output) {
+        String metadata = GenerationSourceFingerprint.capture(root, context.classes());
+        String audit = history.replace(GenerationSourceFingerprint.PREFIX, ORIGINAL_PREFIX)
+                + "// GREYTEST_REVALIDATED_V1 applied_update=" + updateId + " input=" + input + " output=" + output + "\n";
+        String source = test.getSourceCode();
+        String prepared = GenerationSourceFingerprint.attach(withMethodAudit(source, test, audit), metadata);
+        if (!ast(prepared).equals(ast(source))) throw new IllegalArgumentException("Export revalidation changed test code");
+        GenerationSourceFingerprint.alignToSourceRoot(List.of(prepared), root);
+        return prepared;
     }
 
     private boolean sameIdentity(UnitTest test, GeneratedUnitTestDto recorded) {
