@@ -80,6 +80,24 @@ public class PasswordResetMailService {
                 buildOtpHtmlContent(fullName, otpCode));
     }
 
+    /**
+     * Gửi mã OTP 6 chữ số kèm đường dẫn đăng nhập lại về địa chỉ Gmail khi người dùng đăng ký tài khoản mới.
+     *
+     * @return {@code true} nếu đã gửi thành công qua SMTP; {@code false} nếu chưa cấu hình SMTP hoặc gặp lỗi mạng.
+     */
+    public boolean sendRegistrationOtpEmail(String recipientEmail, String fullName, String otpCode) {
+        if (!isSmtpConfigured()) {
+            log.info("[DEV-MAIL] Chưa cấu hình SPRING_MAIL_USERNAME/SPRING_MAIL_PASSWORD. Mã OTP đăng ký cho {}: {}",
+                    recipientEmail, otpCode);
+            return false;
+        }
+        String loginUrl = frontendUrl + "/login";
+        return sendHtmlEmail(
+                recipientEmail,
+                "[GreyTest] Mã OTP xác thực đăng ký tài khoản",
+                buildRegistrationOtpHtmlContent(fullName, otpCode, loginUrl));
+    }
+
     private boolean sendHtmlEmail(String recipientEmail, String subject, String htmlContent) {
         try {
             MimeMessage message = mailSender.createMimeMessage();
@@ -116,6 +134,36 @@ public class PasswordResetMailService {
                   </p>
                 </div>
                 """.formatted(escapeHtml(displayName), escapeHtml(otpCode));
+    }
+
+    private String buildRegistrationOtpHtmlContent(String fullName, String otpCode, String loginUrl) {
+        String displayName = (fullName != null && !fullName.isBlank()) ? fullName.trim() : "Bạn";
+        return """
+                <div style="font-family:Inter,Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;background:#ffffff;color:#0f172a;">
+                  <h2 style="margin:0 0 12px;font-size:20px;color:#0f172a;">GreyTest — Mã xác thực đăng ký tài khoản</h2>
+                  <p style="font-size:14px;line-height:1.6;margin:0 0 16px;">Xin chào <strong>%s</strong>,</p>
+                  <p style="font-size:14px;line-height:1.6;margin:0 0 16px;">
+                    Cảm ơn bạn đã đăng ký tài khoản tại <strong>GreyTest</strong>.
+                    Vui lòng nhập mã OTP 6 chữ số bên dưới để xác thực email và kích hoạt tài khoản của bạn (hiệu lực trong <strong>5 phút</strong>, tối đa 5 lần nhập sai):
+                  </p>
+                  <div style="margin:24px 0;padding:16px;background:#f8fafc;border:1px dashed #94a3b8;border-radius:10px;text-align:center;">
+                    <span style="font-family:monospace;font-size:32px;font-weight:700;letter-spacing:8px;color:#2563eb;">%s</span>
+                  </div>
+                  <div style="margin:20px 0;text-align:center;">
+                    <a href="%s" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;">
+                      Đăng nhập vào GreyTest
+                    </a>
+                  </div>
+                  <p style="font-size:12px;line-height:1.5;color:#475569;margin:0 0 8px;text-align:center;">
+                    Hoặc sao chép đường dẫn đăng nhập vào trình duyệt:
+                  </p>
+                  <p style="font-size:12px;word-break:break-all;color:#2563eb;margin:0 0 20px;text-align:center;">%s</p>
+                  <hr style="border:none;border-top:1px solid #e2e8f0;margin:20px 0;" />
+                  <p style="font-size:12px;color:#64748b;margin:0;">
+                    Tuyệt đối không chia sẻ mã OTP này cho bất kỳ ai. Nếu bạn không thực hiện đăng ký tài khoản này, vui lòng bỏ qua email.
+                  </p>
+                </div>
+                """.formatted(escapeHtml(displayName), escapeHtml(otpCode), loginUrl, loginUrl);
     }
 
     private String buildHtmlContent(String fullName, String resetUrl) {

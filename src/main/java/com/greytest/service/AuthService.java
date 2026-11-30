@@ -35,8 +35,10 @@ import com.greytest.dto.LoginRequest;
 import com.greytest.dto.LoginResponse;
 import com.greytest.dto.PasswordActionResponse;
 import com.greytest.dto.RegisterRequest;
+import com.greytest.dto.RegisterResponse;
 import com.greytest.dto.ResetPasswordRequest;
 import com.greytest.dto.UpdateProfileRequest;
+import com.greytest.dto.VerifyRegistrationRequest;
 import com.greytest.entity.AuthUser;
 import com.greytest.entity.enums.ActivityAction;
 import com.greytest.entity.enums.UserRole;
@@ -57,7 +59,8 @@ import com.nimbusds.jwt.SignedJWT;
 public class AuthService {
 
     private static final Duration TOKEN_TTL = Duration.ofDays(7);
-    // Phiên có quyền quản trị ngắn hơn theo khuyến nghị OWASP ASVS cho tài khoản đặc quyền.
+    // Phiên có quyền quản trị ngắn hơn theo khuyến nghị OWASP ASVS cho tài khoản
+    // đặc quyền.
     private static final Duration ADMIN_TOKEN_TTL = Duration.ofHours(12);
     private static final Duration PASSWORD_RESET_TOKEN_TTL = Duration.ofMinutes(15);
     private static final String TOKEN_ISSUER = "greytest";
@@ -76,7 +79,8 @@ public class AuthService {
     public static final Pattern PASSWORD_PATTERN = Pattern.compile(
             "^(?=.*[A-Za-z0-9])\\S{6,72}$");
 
-    // Cấu hình chống tấn công dò mật khẩu (Brute-force Rate Limiting) và OTP quên mật khẩu
+    // Cấu hình chống tấn công dò mật khẩu (Brute-force Rate Limiting) và OTP quên
+    // mật khẩu
     public static final int MAX_FAILED_LOGIN_ATTEMPTS = 5;
     private static final long LOGIN_LOCKOUT_WINDOW_MS = 5 * 60_000L; // 5 phút
     private static final long OTP_TTL_MS = 5 * 60_000L; // 5 phút
@@ -104,9 +108,32 @@ public class AuthService {
         }
     }
 
+    private static final class RegistrationPendingEntry {
+        final String code;
+        final String email;
+        final String fullName;
+        final String passwordHash;
+        final long createdAtMs;
+        final long expiresAtMs;
+        final AtomicInteger attempts = new AtomicInteger(0);
+        volatile boolean consumed = false;
+
+        RegistrationPendingEntry(String code, String email, String fullName, String passwordHash, long createdAtMs,
+                long expiresAtMs) {
+            this.code = code;
+            this.email = email;
+            this.fullName = fullName;
+            this.passwordHash = passwordHash;
+            this.createdAtMs = createdAtMs;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
     private final ConcurrentHashMap<String, LoginAttemptTracker> loginAttemptMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, OtpEntry> passwordResetOtpMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> otpCooldownMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, RegistrationPendingEntry> registrationPendingMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> registrationCooldownMap = new ConcurrentHashMap<>();
     private final SecureRandom secureRandom = new SecureRandom();
 
     private final AuthUserRepository userRepository;
@@ -169,10 +196,14 @@ public class AuthService {
         this.currentRequest = currentRequest;
         this.mailService = mailService;
         this.googleTokenVerifier = googleTokenVerifier;
-        this.trustedProxyResolver = trustedProxyResolver != null ? trustedProxyResolver : new com.greytest.security.waf.TrustedProxyResolver();
+        this.trustedProxyResolver = trustedProxyResolver != null ? trustedProxyResolver
+                : new com.greytest.security.waf.TrustedProxyResolver();
     }
 
-    /** Trả về cấu hình Google Sign-In công khai để Frontend khởi tạo Google Identity Services. */
+    /**
+     * Trả về cấu hình Google Sign-In công khai để Frontend khởi tạo Google Identity
+     * Services.
+     */
     public GoogleConfigResponse getGoogleConfig() {
         boolean enabled = googleTokenVerifier != null && googleTokenVerifier.isConfigured();
         String clientId = enabled ? googleTokenVerifier.getGoogleClientId() : "";
@@ -180,9 +211,12 @@ public class AuthService {
     }
 
     /**
-     * Đăng nhập bằng Google Identity Services (GIS): xác thực Google ID Token chuẩn RS256,
-     * tự động tạo tài khoản USER gói FREE nếu email chưa tồn tại và cấp JWT phiên làm việc.
-     * Lưu ý: Không gắn @Transactional bọc ngoài bước verifyIdToken để tránh giữ kết nối DB khi tải Google JWKS.
+     * Đăng nhập bằng Google Identity Services (GIS): xác thực Google ID Token chuẩn
+     * RS256,
+     * tự động tạo tài khoản USER gói FREE nếu email chưa tồn tại và cấp JWT phiên
+     * làm việc.
+     * Lưu ý: Không gắn @Transactional bọc ngoài bước verifyIdToken để tránh giữ kết
+     * nối DB khi tải Google JWKS.
      */
     public LoginResponse googleLogin(GoogleLoginRequest request) {
         if (request == null || request.credential() == null || request.credential().isBlank()) {
@@ -204,7 +238,8 @@ public class AuthService {
             user = new AuthUser();
             user.setEmail(email);
             user.setFullName(normalizeGoogleFullName(googleUser.fullName()));
-            // Cột password_hash bắt buộc NOT NULL trong DB; gán mật khẩu ngẫu nhiên không thể đoán
+            // Cột password_hash bắt buộc NOT NULL trong DB; gán mật khẩu ngẫu nhiên không
+            // thể đoán
             user.setPasswordHash(passwordEncoder.encode(UUID.randomUUID().toString()));
             user.setRole(UserRole.USER);
             user.setTier(com.greytest.entity.enums.UserTier.FREE);
@@ -214,7 +249,8 @@ public class AuthService {
             recordLoginEvent(user, "GOOGLE_REGISTER");
         } else {
             if (!Boolean.TRUE.equals(user.getEnabled())) {
-                throw new AuthException("ACCOUNT_DISABLED", "Tài khoản của bạn đã bị vô hiệu hóa", HttpStatus.FORBIDDEN);
+                throw new AuthException("ACCOUNT_DISABLED", "Tài khoản của bạn đã bị vô hiệu hóa",
+                        HttpStatus.FORBIDDEN);
             }
             if (user.getRole() == UserRole.ADMIN) {
                 throw new AuthException("ADMIN_LOGIN_REQUIRED",
@@ -230,8 +266,15 @@ public class AuthService {
         return new LoginResponse(issueToken(user), toDto(user));
     }
 
-    @Transactional
-    public LoginResponse register(RegisterRequest request) {
+    /**
+     * Khởi tạo yêu cầu đăng ký tài khoản: kiểm tra email chưa tồn tại, sinh mã OTP
+     * 6 chữ số (hiệu lực 5 phút)
+     * và gửi về hộp thư Gmail của người dùng kèm đường link đăng nhập lại (hoặc trả
+     * fallback local khi SMTP chưa cấu hình).
+     * Lưu ý: Không gắn @Transactional để quá trình gửi email SMTP không giữ kết nối
+     * DB.
+     */
+    public RegisterResponse register(RegisterRequest request) {
         if (request == null) {
             throw badRequest("Dữ liệu đăng ký không hợp lệ");
         }
@@ -243,14 +286,147 @@ public class AuthService {
             throw new AuthException("EMAIL_EXISTS", "Email đã được sử dụng", HttpStatus.CONFLICT);
         }
 
+        long now = System.currentTimeMillis();
+        registrationCooldownMap.entrySet().removeIf(e -> (now - e.getValue()) >= OTP_RESEND_COOLDOWN_MS);
+        registrationPendingMap.entrySet().removeIf(e -> e.getValue().consumed || now > e.getValue().expiresAtMs);
+
+        Long lastRequestedAt = registrationCooldownMap.get(email);
+        if (lastRequestedAt != null && (now - lastRequestedAt) < OTP_RESEND_COOLDOWN_MS) {
+            long waitSec = Math.max(1L, (OTP_RESEND_COOLDOWN_MS - (now - lastRequestedAt) + 999L) / 1000L);
+            throw new AuthException(
+                    "OTP_COOLDOWN",
+                    "Vui lòng đợi " + waitSec + " giây trước khi yêu cầu gửi lại mã OTP đăng ký",
+                    HttpStatus.TOO_MANY_REQUESTS);
+        }
+
+        String otpCode = "%06d".formatted(secureRandom.nextInt(1_000_000));
+        String passwordHash = passwordEncoder.encode(request.password());
+        RegistrationPendingEntry pendingEntry = new RegistrationPendingEntry(
+                otpCode,
+                email,
+                request.fullName().trim(),
+                passwordHash,
+                now,
+                now + OTP_TTL_MS);
+
+        registrationPendingMap.put(email, pendingEntry);
+        registrationCooldownMap.put(email, now);
+
+        boolean smtpConfigured = mailService != null && mailService.isSmtpConfigured();
+        if (smtpConfigured) {
+            boolean mailSent = mailService.sendRegistrationOtpEmail(email, request.fullName(), otpCode);
+            if (!mailSent) {
+                registrationPendingMap.remove(email, pendingEntry);
+                registrationCooldownMap.remove(email);
+                throw new AuthException(
+                        "MAIL_SEND_FAILED",
+                        "Không thể gửi email mã OTP lúc này. Vui lòng thử lại sau",
+                        HttpStatus.SERVICE_UNAVAILABLE);
+            }
+            return new RegisterResponse(
+                    "Đã gửi mã OTP 6 chữ số tới " + email + ". Vui lòng kiểm tra hộp thư Gmail để xác thực tài khoản.",
+                    true,
+                    null);
+        }
+
+        if (mailService != null) {
+            mailService.sendRegistrationOtpEmail(email, request.fullName(), otpCode);
+        }
+        return new RegisterResponse(
+                "Hệ thống chưa cấu hình SMTP Gmail. Sử dụng mã OTP dự phòng bên dưới để xác thực tài khoản.",
+                false,
+                otpCode);
+    }
+
+    /**
+     * Xác thực mã OTP 6 chữ số đăng ký tài khoản, kích hoạt emailVerified = true và
+     * cấp JWT đăng nhập.
+     */
+    @Transactional
+    public LoginResponse verifyRegistration(VerifyRegistrationRequest request) {
+        if (request == null) {
+            throw badRequest("Dữ liệu xác thực đăng ký không hợp lệ");
+        }
+        validateEmailOnly(request.email());
+        String normalizedEmail = normalizeEmail(request.email());
+
+        if (request.otp() == null || !OTP_PATTERN.matcher(request.otp().trim()).matches()) {
+            throw badRequest("Mã OTP phải gồm đúng 6 chữ số");
+        }
+        String otp = request.otp().trim();
+
+        RegistrationPendingEntry entry = registrationPendingMap.get(normalizedEmail);
+        if (entry == null || entry.consumed) {
+            throw new AuthException(
+                    "INVALID_OTP",
+                    "Mã OTP không tồn tại hoặc đã hết hạn. Vui lòng đăng ký lại",
+                    HttpStatus.BAD_REQUEST);
+        }
+
+        synchronized (entry) {
+            if (entry.consumed) {
+                throw new AuthException(
+                        "INVALID_OTP",
+                        "Mã OTP này đã được sử dụng. Vui lòng đăng ký lại",
+                        HttpStatus.BAD_REQUEST);
+            }
+
+            long now = System.currentTimeMillis();
+            if (now > entry.expiresAtMs) {
+                registrationPendingMap.remove(normalizedEmail, entry);
+                throw new AuthException(
+                        "OTP_EXPIRED",
+                        "Mã OTP đã hết hạn. Vui lòng đăng ký lại để nhận mã mới",
+                        HttpStatus.BAD_REQUEST);
+            }
+
+            int attempts = entry.attempts.incrementAndGet();
+            if (attempts > MAX_OTP_ATTEMPTS) {
+                entry.consumed = true;
+                registrationPendingMap.remove(normalizedEmail, entry);
+                throw new AuthException(
+                        "OTP_ATTEMPTS_EXCEEDED",
+                        "Bạn đã nhập sai mã OTP quá 5 lần. Vui lòng đăng ký lại để nhận mã mới",
+                        HttpStatus.TOO_MANY_REQUESTS);
+            }
+
+            boolean matches = MessageDigest.isEqual(
+                    entry.code.getBytes(StandardCharsets.UTF_8),
+                    otp.getBytes(StandardCharsets.UTF_8));
+            if (!matches) {
+                if (attempts >= MAX_OTP_ATTEMPTS) {
+                    entry.consumed = true;
+                    registrationPendingMap.remove(normalizedEmail, entry);
+                    throw new AuthException(
+                            "OTP_ATTEMPTS_EXCEEDED",
+                            "Bạn đã nhập sai mã OTP quá 5 lần. Vui lòng đăng ký lại để nhận mã mới",
+                            HttpStatus.TOO_MANY_REQUESTS);
+                }
+                throw new AuthException(
+                        "INVALID_OTP",
+                        "Mã OTP không chính xác (còn " + (MAX_OTP_ATTEMPTS - attempts) + " lần thử)",
+                        HttpStatus.BAD_REQUEST);
+            }
+
+            entry.consumed = true;
+            registrationPendingMap.remove(normalizedEmail, entry);
+        }
+
+        if (userRepository.findByEmailIgnoreCase(normalizedEmail).isPresent()) {
+            throw new AuthException("EMAIL_EXISTS", "Email đã được sử dụng", HttpStatus.CONFLICT);
+        }
+
         AuthUser user = new AuthUser();
-        user.setEmail(email);
-        user.setFullName(request.fullName().trim());
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
+        user.setEmail(normalizedEmail);
+        user.setFullName(entry.fullName);
+        user.setPasswordHash(entry.passwordHash);
         user.setRole(UserRole.USER);
+        user.setTier(com.greytest.entity.enums.UserTier.FREE);
         user.setEnabled(true);
+        user.setEmailVerified(true);
         user = userRepository.save(user);
-        recordLoginEvent(user, "REGISTER");
+
+        recordLoginEvent(user, "REGISTER_VERIFIED");
         return new LoginResponse(issueToken(user), toDto(user));
     }
 
@@ -278,9 +454,12 @@ public class AuthService {
     }
 
     /**
-     * Khởi tạo yêu cầu quên mật khẩu: kiểm tra email hợp lệ và tồn tại, sinh mã OTP 6 chữ số (hiệu lực 5 phút)
-     * và gửi về hộp thư Gmail của người dùng (hoặc trả fallback local khi SMTP chưa cấu hình).
-     * Lưu ý: Không gắn @Transactional để quá trình gửi email SMTP không giữ kết nối DB.
+     * Khởi tạo yêu cầu quên mật khẩu: kiểm tra email hợp lệ và tồn tại, sinh mã OTP
+     * 6 chữ số (hiệu lực 5 phút)
+     * và gửi về hộp thư Gmail của người dùng (hoặc trả fallback local khi SMTP chưa
+     * cấu hình).
+     * Lưu ý: Không gắn @Transactional để quá trình gửi email SMTP không giữ kết nối
+     * DB.
      */
     public ForgotPasswordResponse forgotPassword(ForgotPasswordRequest request) {
         if (request == null) {
@@ -357,8 +536,10 @@ public class AuthService {
     }
 
     /**
-     * Đặt lại mật khẩu mới bằng mã OTP 6 chữ số gửi qua Gmail (hoặc token từ đường dẫn email dự phòng).
-     * Mã OTP và JWT đều chỉ dùng được đúng 1 lần và sẽ tự vô hiệu hóa sau khi đổi mật khẩu thành công.
+     * Đặt lại mật khẩu mới bằng mã OTP 6 chữ số gửi qua Gmail (hoặc token từ đường
+     * dẫn email dự phòng).
+     * Mã OTP và JWT đều chỉ dùng được đúng 1 lần và sẽ tự vô hiệu hóa sau khi đổi
+     * mật khẩu thành công.
      */
     @Transactional
     public PasswordActionResponse resetPassword(ResetPasswordRequest request) {
@@ -402,8 +583,10 @@ public class AuthService {
     }
 
     /**
-     * Nhà cung cấp OAuth vừa xác nhận chủ email. Nếu tài khoản được tạo bằng mật khẩu mà chưa xác minh email thì
-     * người tạo có thể là kẻ chiếm chỗ: hủy mật khẩu và mọi phiên cũ. Trả true nếu tài khoản đã thay đổi.
+     * Nhà cung cấp OAuth vừa xác nhận chủ email. Nếu tài khoản được tạo bằng mật
+     * khẩu mà chưa xác minh email thì
+     * người tạo có thể là kẻ chiếm chỗ: hủy mật khẩu và mọi phiên cũ. Trả true nếu
+     * tài khoản đã thay đổi.
      */
     static boolean claimByVerifiedEmail(AuthUser user, PasswordEncoder encoder) {
         if (Boolean.TRUE.equals(user.getEmailVerified())) {
@@ -415,7 +598,10 @@ public class AuthService {
         return true;
     }
 
-    /** JWT chỉ lưu thời điểm cấp tới giây nên cắt phần lẻ để phiên mới cấp ngay sau đó vẫn dùng được. */
+    /**
+     * JWT chỉ lưu thời điểm cấp tới giây nên cắt phần lẻ để phiên mới cấp ngay sau
+     * đó vẫn dùng được.
+     */
     private static void invalidateSessions(AuthUser user) {
         user.setSessionsValidFrom(java.time.LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
     }
@@ -476,7 +662,8 @@ public class AuthService {
                         "Mã OTP không chính xác (còn " + (MAX_OTP_ATTEMPTS - attempts) + " lần thử)",
                         HttpStatus.BAD_REQUEST);
             }
-            // Đánh dấu đã tiêu thụ trước khi rời synchronized để chặn race condition dùng lại OTP
+            // Đánh dấu đã tiêu thụ trước khi rời synchronized để chặn race condition dùng
+            // lại OTP
             entry.consumed = true;
             passwordResetOtpMap.remove(normalizedEmail, entry);
         }
@@ -517,7 +704,8 @@ public class AuthService {
             throw badRequest("Xác nhận mật khẩu mới không khớp");
         }
         if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
-            throw new AuthException("INVALID_CURRENT_PASSWORD", "Mật khẩu hiện tại không chính xác", HttpStatus.BAD_REQUEST);
+            throw new AuthException("INVALID_CURRENT_PASSWORD", "Mật khẩu hiện tại không chính xác",
+                    HttpStatus.BAD_REQUEST);
         }
         if (passwordEncoder.matches(request.newPassword(), user.getPasswordHash())) {
             throw badRequest("Mật khẩu mới không được trùng với mật khẩu hiện tại");
@@ -543,9 +731,11 @@ public class AuthService {
         }
         user.setFullName(trimmed);
         user.setPhoneNumber(request.phoneNumber() != null && !request.phoneNumber().isBlank()
-                ? request.phoneNumber().trim() : null);
+                ? request.phoneNumber().trim()
+                : null);
         user.setGender(request.gender() != null && !request.gender().isBlank()
-                ? request.gender().trim() : null);
+                ? request.gender().trim()
+                : null);
         user.setDateOfBirth(request.dateOfBirth());
         AuthUser saved = userRepository.save(user);
         if (activityService != null) {
@@ -554,28 +744,29 @@ public class AuthService {
                 activityService.record(saved.getId(), ActivityAction.USER_UPDATE_PROFILE, null, Map.of(
                         "ip", ip != null ? ip : "127.0.0.1",
                         "fullName", trimmed,
-                        "status", "SUCCESS"
-                ));
-            } catch (Exception ignored) {}
+                        "status", "SUCCESS"));
+            } catch (Exception ignored) {
+            }
         }
         return toDto(saved);
     }
 
     void recordLoginEvent(AuthUser user, String portal) {
-        if (activityService == null || user == null || user.getId() == null) return;
+        if (activityService == null || user == null || user.getId() == null)
+            return;
         try {
             String ip = currentRequest != null ? resolveCurrentClientIp() : "127.0.0.1";
             String userAgent = "Web Client";
             if (currentRequest != null) {
                 String ua = currentRequest.getHeader("User-Agent");
-                if (ua != null && !ua.isBlank()) userAgent = ua;
+                if (ua != null && !ua.isBlank())
+                    userAgent = ua;
             }
             activityService.record(user.getId(), ActivityAction.USER_LOGIN, null, Map.of(
                     "ip", ip != null ? ip : "127.0.0.1",
                     "userAgent", userAgent != null ? userAgent : "Browser",
                     "portal", portal,
-                    "status", "SUCCESS"
-            ));
+                    "status", "SUCCESS"));
         } catch (Exception ignored) {
             // Không làm gián đoạn luồng login nếu ghi log xảy ra sự cố
         }
@@ -643,7 +834,8 @@ public class AuthService {
                 return Optional.empty();
             }
             String token = authorizationHeader.substring("Bearer ".length()).trim();
-            if (token.length() > 4096) return Optional.empty();
+            if (token.length() > 4096)
+                return Optional.empty();
             SignedJWT jwt = SignedJWT.parse(token);
             JWSHeader header = jwt.getHeader();
             // Chỉ nhận hợp đồng JWT của ứng dụng, không chọn thuật toán theo token gửi lên.
@@ -788,7 +980,8 @@ public class AuthService {
             long userId = Long.parseLong(claims.getSubject());
             AuthUser user = userRepository.findById(userId).orElseThrow(this::invalidResetToken);
             if (!Boolean.TRUE.equals(user.getEnabled())) {
-                throw new AuthException("ACCOUNT_DISABLED", "Tài khoản của bạn đã bị vô hiệu hóa", HttpStatus.FORBIDDEN);
+                throw new AuthException("ACCOUNT_DISABLED", "Tài khoản của bạn đã bị vô hiệu hóa",
+                        HttpStatus.FORBIDDEN);
             }
             String expectedFp = passwordHashFingerprint(user.getPasswordHash());
             String tokenFp = claims.getStringClaim(PASSWORD_RESET_FINGERPRINT_CLAIM);
@@ -845,7 +1038,8 @@ public class AuthService {
                 return remote.trim();
             }
         } catch (Exception ignored) {
-            // Trong môi trường unit test hoặc ngoài request scope thì mặc định theo loopback IP
+            // Trong môi trường unit test hoặc ngoài request scope thì mặc định theo
+            // loopback IP
         }
         return "127.0.0.1";
     }
@@ -854,7 +1048,8 @@ public class AuthService {
     private final AtomicLong lastLoginCleanupMs = new AtomicLong(0);
 
     private boolean isTrustedOrLoopback(String ip) {
-        if (ip == null || ip.isBlank()) return true;
+        if (ip == null || ip.isBlank())
+            return true;
         if (trustedProxyResolver != null && trustedProxyResolver.isTrustedProxy(ip)) {
             return true;
         }
@@ -868,7 +1063,8 @@ public class AuthService {
     private void checkBruteForceLockout(String attemptKey) {
         checkLockoutKey(attemptKey);
         String ip = resolveCurrentClientIp();
-        // Không khóa toàn bộ IP nếu IP là Trusted Proxy hoặc Loopback để tránh DoS toàn hệ thống khi chạy sau reverse proxy (Finding SEC-P5-01)
+        // Không khóa toàn bộ IP nếu IP là Trusted Proxy hoặc Loopback để tránh DoS toàn
+        // hệ thống khi chạy sau reverse proxy (Finding SEC-P5-01)
         if (!isTrustedOrLoopback(ip)) {
             checkLockoutKey("ip:" + ip);
         }
@@ -885,8 +1081,7 @@ public class AuthService {
             throw new AuthException(
                     "TOO_MANY_LOGIN_ATTEMPTS",
                     "Quá nhiều lần đăng nhập thất bại. Vui lòng thử lại sau " + retryAfterSec + " giây",
-                    HttpStatus.TOO_MANY_REQUESTS
-            );
+                    HttpStatus.TOO_MANY_REQUESTS);
         }
         if (now - tracker.firstFailureAtMs > LOGIN_LOCKOUT_WINDOW_MS) {
             loginAttemptMap.remove(key, tracker);
@@ -912,7 +1107,8 @@ public class AuthService {
         cleanupLoginAttemptsIfFull();
         recordFailedKey(attemptKey);
         String ip = resolveCurrentClientIp();
-        // Chỉ ghi nhận khóa per-IP cho untrusted client IP ngoài Internet; không khóa proxy/loopback
+        // Chỉ ghi nhận khóa per-IP cho untrusted client IP ngoài Internet; không khóa
+        // proxy/loopback
         if (!isTrustedOrLoopback(ip)) {
             recordFailedKey("ip:" + ip);
         }
@@ -924,7 +1120,8 @@ public class AuthService {
     private void recordFailedKey(String key) {
         long now = System.currentTimeMillis();
         LoginAttemptTracker tracker = loginAttemptMap.compute(key, (k, existing) -> {
-            if (existing == null || (now - existing.firstFailureAtMs > LOGIN_LOCKOUT_WINDOW_MS && existing.lockedUntilMs <= now)) {
+            if (existing == null
+                    || (now - existing.firstFailureAtMs > LOGIN_LOCKOUT_WINDOW_MS && existing.lockedUntilMs <= now)) {
                 LoginAttemptTracker fresh = new LoginAttemptTracker();
                 fresh.firstFailureAtMs = now;
                 fresh.failedCount.set(1);
@@ -942,8 +1139,7 @@ public class AuthService {
             throw new AuthException(
                     "TOO_MANY_LOGIN_ATTEMPTS",
                     "Quá nhiều lần đăng nhập thất bại. Vui lòng thử lại sau " + retryAfterSec + " giây",
-                    HttpStatus.TOO_MANY_REQUESTS
-            );
+                    HttpStatus.TOO_MANY_REQUESTS);
         }
     }
 

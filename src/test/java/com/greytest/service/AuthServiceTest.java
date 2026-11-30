@@ -17,8 +17,10 @@ import com.greytest.dto.ForgotPasswordRequest;
 import com.greytest.dto.GoogleLoginRequest;
 import com.greytest.dto.LoginRequest;
 import com.greytest.dto.RegisterRequest;
+import com.greytest.dto.RegisterResponse;
 import com.greytest.dto.ResetPasswordRequest;
 import com.greytest.dto.UpdateProfileRequest;
+import com.greytest.dto.VerifyRegistrationRequest;
 import com.greytest.entity.AuthUser;
 import com.greytest.entity.enums.UserRole;
 import com.greytest.entity.enums.UserTier;
@@ -449,6 +451,119 @@ class AuthServiceTest {
         String hash = squatted.getPasswordHash();
         assertThat(AuthService.claimByVerifiedEmail(squatted, new BCryptPasswordEncoder())).isFalse();
         assertThat(squatted.getPasswordHash()).isEqualTo(hash);
+    }
+
+    @Test
+    void registerSendsOtpAndVerifyRegistrationActivatesUser() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        when(repository.findByEmailIgnoreCase("newbie@greytest.dev")).thenReturn(Optional.empty());
+        when(repository.save(any(AuthUser.class))).thenAnswer(invocation -> {
+            AuthUser saved = invocation.getArgument(0);
+            saved.setId(99L);
+            return saved;
+        });
+
+        AuthService service = new AuthService(repository, TOKEN_SECRET);
+
+        RegisterResponse regResponse = service.register(new RegisterRequest("newbie@greytest.dev", "password123", "Newbie Dev"));
+        assertThat(regResponse).isNotNull();
+        assertThat(regResponse.devOtp()).isNotNull().hasSize(6);
+
+        // Xác thực sai mã OTP
+        assertThatThrownBy(() -> service.verifyRegistration(new VerifyRegistrationRequest("newbie@greytest.dev", "000000")))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> "INVALID_OTP".equals(((AuthException) e).getCode()));
+
+        // Xác thực đúng mã OTP
+        var loginResponse = service.verifyRegistration(new VerifyRegistrationRequest("newbie@greytest.dev", regResponse.devOtp()));
+        assertThat(loginResponse).isNotNull();
+        assertThat(loginResponse.token()).isNotBlank();
+        assertThat(loginResponse.user().email()).isEqualTo("newbie@greytest.dev");
+        assertThat(loginResponse.user().fullName()).isEqualTo("Newbie Dev");
+    }
+
+    @Test
+    void registerRejectsExistingEmail() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        when(repository.findByEmailIgnoreCase("user@greytest.dev")).thenReturn(Optional.of(user(UserRole.USER)));
+
+        AuthService service = new AuthService(repository, TOKEN_SECRET);
+
+        assertThatThrownBy(() -> service.register(new RegisterRequest("user@greytest.dev", "password123", "Test User")))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> "EMAIL_EXISTS".equals(((AuthException) e).getCode()));
+    }
+
+    @Test
+    void registerEnforcesCooldownOnRepeatedRequests() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        when(repository.findByEmailIgnoreCase("cooldown@greytest.dev")).thenReturn(Optional.empty());
+
+        AuthService service = new AuthService(repository, TOKEN_SECRET);
+
+        service.register(new RegisterRequest("cooldown@greytest.dev", "password123", "Cooldown User"));
+
+        // Gửi lại ngay lập tức bị chặn 429 TOO_MANY_REQUESTS
+        assertThatThrownBy(() -> service.register(new RegisterRequest("cooldown@greytest.dev", "password123", "Cooldown User")))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> "OTP_COOLDOWN".equals(((AuthException) e).getCode())
+                        && ((AuthException) e).getStatus() == HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    @Test
+    void verifyRegistrationEnforcesMaxAttemptsAndPreventsReplay() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        when(repository.findByEmailIgnoreCase("brute@greytest.dev")).thenReturn(Optional.empty());
+        when(repository.save(any(AuthUser.class))).thenAnswer(invocation -> {
+            AuthUser saved = invocation.getArgument(0);
+            saved.setId(102L);
+            return saved;
+        });
+
+        AuthService service = new AuthService(repository, TOKEN_SECRET);
+        RegisterResponse reg = service.register(new RegisterRequest("brute@greytest.dev", "password123", "Brute User"));
+
+        // 4 lần nhập sai đầu tiên trả 400 INVALID_OTP
+        for (int i = 1; i <= 4; i++) {
+            assertThatThrownBy(() -> service.verifyRegistration(new VerifyRegistrationRequest("brute@greytest.dev", "000000")))
+                    .isInstanceOf(AuthException.class)
+                    .matches(e -> "INVALID_OTP".equals(((AuthException) e).getCode())
+                            && ((AuthException) e).getStatus() == HttpStatus.BAD_REQUEST);
+        }
+
+        // Lần thứ 5 sai kích hoạt khóa OTP_ATTEMPTS_EXCEEDED (429) và xóa phiên
+        assertThatThrownBy(() -> service.verifyRegistration(new VerifyRegistrationRequest("brute@greytest.dev", "000000")))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> "OTP_ATTEMPTS_EXCEEDED".equals(((AuthException) e).getCode())
+                        && ((AuthException) e).getStatus() == HttpStatus.TOO_MANY_REQUESTS);
+
+        // Kể cả nhập đúng mã sau đó cũng bị từ chối vì đã bị xóa
+        assertThatThrownBy(() -> service.verifyRegistration(new VerifyRegistrationRequest("brute@greytest.dev", reg.devOtp())))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> "INVALID_OTP".equals(((AuthException) e).getCode()));
+    }
+
+    @Test
+    void registerWithSmtpConfiguredHidesDevOtpAndHandlesMailFailure() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        when(repository.findByEmailIgnoreCase("user@greytest.dev")).thenReturn(Optional.empty());
+
+        PasswordResetMailService failMail = mock(PasswordResetMailService.class);
+        when(failMail.isSmtpConfigured()).thenReturn(true);
+        when(failMail.sendRegistrationOtpEmail(any(), any(), any())).thenReturn(false);
+
+        AuthService failService = new AuthService(repository, TOKEN_SECRET, null, null, failMail, null);
+        assertThatThrownBy(() -> failService.register(new RegisterRequest("user@greytest.dev", "password123", "User")))
+                .isInstanceOfSatisfying(AuthException.class, ex -> assertThat(ex.getCode()).isEqualTo("MAIL_SEND_FAILED"));
+
+        PasswordResetMailService okMail = mock(PasswordResetMailService.class);
+        when(okMail.isSmtpConfigured()).thenReturn(true);
+        when(okMail.sendRegistrationOtpEmail(any(), any(), any())).thenReturn(true);
+
+        AuthService okService = new AuthService(repository, TOKEN_SECRET, null, null, okMail, null);
+        RegisterResponse res = okService.register(new RegisterRequest("user@greytest.dev", "password123", "User"));
+        assertThat(res.mailSent()).isTrue();
+        assertThat(res.devOtp()).isNull();
     }
 
     private AuthUser user(UserRole role) {
