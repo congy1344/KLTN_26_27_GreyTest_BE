@@ -228,12 +228,17 @@ class Chapter5PipelineIntegrationTest {
     }
 
     private String register() throws Exception {
-        JsonNode result = json(mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
-                .content(mapper.writeValueAsString(Map.of("email", UUID.randomUUID() + "@chapter5.test",
+        String email = UUID.randomUUID() + "@chapter5.test";
+        JsonNode regResult = json(mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsString(Map.of("email", email,
                         "password", "chapter5-test-password", "fullName", "Chapter 5 fixture"))))
                 .andExpect(status().isOk()));
-        userIds.add(result.path("user").path("id").asLong());
-        return "Bearer " + result.path("token").asText();
+        String otp = regResult.path("devOtp").asText();
+        JsonNode verifyResult = json(mvc.perform(post("/api/auth/register/verify").contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsString(Map.of("email", email, "otp", otp))))
+                .andExpect(status().isOk()));
+        userIds.add(verifyResult.path("user").path("id").asLong());
+        return "Bearer " + verifyResult.path("token").asText();
     }
 
     private long analyzedProject() throws Exception {

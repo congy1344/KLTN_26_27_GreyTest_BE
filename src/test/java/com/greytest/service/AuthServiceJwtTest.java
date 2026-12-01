@@ -87,7 +87,8 @@ class AuthServiceJwtTest {
             return saved;
         });
 
-        var response = service.register(new RegisterRequest("user@greytest.dev", "correct-password", "Test User"));
+        var reg = service.register(new RegisterRequest("user@greytest.dev", "correct-password", "Test User"));
+        var response = service.verifyRegistration(new com.greytest.dto.VerifyRegistrationRequest("user@greytest.dev", reg.devOtp()));
 
         assertThat(SignedJWT.parse(response.token()).verify(new MACVerifier(SECRET))).isTrue();
         assertThat(response.user().role()).isEqualTo(UserRole.USER);

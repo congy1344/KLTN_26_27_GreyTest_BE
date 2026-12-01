@@ -548,7 +548,8 @@ public class AdminService {
      * Hủy/Dừng tác vụ đang chạy hoặc đang trong hàng đợi sinh test.
      */
     public void cancelActiveJob(AuthUser admin, Long projectId, GenerationProgressStage stage) {
-        if (generationJobService != null) generationJobService.stopAutoResume(projectId);
+        if (generationJobService != null)
+            generationJobService.stopAutoResume(projectId);
         if (progressService != null) {
             progressService.fail(projectId, stage, "Tác vụ đã bị hủy bởi Quản trị viên.");
         }
@@ -1016,8 +1017,8 @@ public class AdminService {
             if (request.underAttackMode() != null)
                 auditMeta.put("underAttackMode", request.underAttackMode());
             if (request.emergencySafeMode() != null)
-                  auditMeta.put("emergencySafeMode", request.emergencySafeMode());
-              if (request.rateLimitPerMinute() != null)
+                auditMeta.put("emergencySafeMode", request.emergencySafeMode());
+            if (request.rateLimitPerMinute() != null)
                 auditMeta.put("rateLimitPerMinute", request.rateLimitPerMinute());
             if (request.underAttackRateLimitPerMinute() != null)
                 auditMeta.put("underAttackRateLimitPerMinute", request.underAttackRateLimitPerMinute());
@@ -1238,7 +1239,8 @@ public class AdminService {
                 "MONTHLY",
                 1500,
                 8,
-                List.of("Toàn bộ tính năng gói PLUS", "1.500 lượt gọi AI mỗi tháng", "Phân tích cú pháp AST & Call Graph sâu",
+                List.of("Toàn bộ tính năng gói PLUS", "1.500 lượt gọi AI mỗi tháng",
+                        "Phân tích cú pháp AST & Call Graph sâu",
                         "Sinh song song tối đa 8 batch",
                         "Vòng lặp JaCoCo Refinement tự cải thiện độ bao phủ"),
                 "Toàn bộ tính năng phân tích sâu & JaCoCo Refinement",
@@ -1376,7 +1378,8 @@ public class AdminService {
                     String.join("\n", sanitizedFeatures),
                     req.description() != null ? req.description() : "",
                     req.active() != null ? req.active() : true,
-                    req.resetCycle() != null && !req.resetCycle().isBlank() ? req.resetCycle().trim().toUpperCase() : "WEEKLY");
+                    req.resetCycle() != null && !req.resetCycle().isBlank() ? req.resetCycle().trim().toUpperCase()
+                            : "WEEKLY");
             pkg = tierPackageRepository.save(pkg);
             activityService.record(admin.getId(), ActivityAction.ADMIN_STATUS_CHANGE, null,
                     Map.of("action", "CREATE_TIER_PACKAGE", "code", code));
@@ -1402,7 +1405,8 @@ public class AdminService {
                 sanitizedFeatures,
                 req.description() != null ? req.description() : "",
                 req.active() != null ? req.active() : true,
-                req.resetCycle() != null && !req.resetCycle().isBlank() ? req.resetCycle().trim().toUpperCase() : "WEEKLY");
+                req.resetCycle() != null && !req.resetCycle().isBlank() ? req.resetCycle().trim().toUpperCase()
+                        : "WEEKLY");
         tierPackages.put(code, pkg);
         activityService.record(admin.getId(), ActivityAction.ADMIN_STATUS_CHANGE, null,
                 Map.of("action", "CREATE_TIER_PACKAGE", "code", code));
@@ -1730,7 +1734,8 @@ public class AdminService {
         Map<String, String> effective = Map.of(
                 "ai.provider", dynamicProvider != null ? dynamicProvider : llmProvider,
                 "ai.model", dynamicModel != null ? dynamicModel : llmModel,
-                "ai.batch_concurrency", String.valueOf(llmBatchExecutor != null ? llmBatchExecutor.getConcurrency() : batchConcurrency));
+                "ai.batch_concurrency",
+                String.valueOf(llmBatchExecutor != null ? llmBatchExecutor.getConcurrency() : batchConcurrency));
         if (systemSettingRepository != null) {
             List<SystemSetting> list = systemSettingRepository.findAll();
             for (SystemSetting s : list) {

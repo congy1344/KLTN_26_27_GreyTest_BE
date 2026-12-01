@@ -70,12 +70,20 @@ class AuthControllerJwtTest {
 
     @Test
     void registeredUserCanUseReturnedJwtOnProtectedMeEndpoint() throws Exception {
-        String response = mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+        String registerJson = mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
                         .content(mapper.writeValueAsString(Map.of("email", "new@greytest.dev",
                                 "password", "correct-password", "fullName", "New User"))))
-                .andExpect(status().isOk()).andExpect(jsonPath("user.role").value("USER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("devOtp").isNotEmpty())
                 .andReturn().getResponse().getContentAsString();
-        String token = mapper.readTree(response).get("token").asText();
+        String otp = mapper.readTree(registerJson).get("devOtp").asText();
+
+        String verifyJson = mvc.perform(post("/api/auth/register/verify").contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("email", "new@greytest.dev", "otp", otp))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("user.role").value("USER"))
+                .andReturn().getResponse().getContentAsString();
+        String token = mapper.readTree(verifyJson).get("token").asText();
 
         assertThat(token.split("\\.")).hasSize(3);
         mvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + token))

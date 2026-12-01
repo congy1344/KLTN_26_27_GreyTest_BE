@@ -20,8 +20,10 @@ import com.greytest.dto.LoginRequest;
 import com.greytest.dto.LoginResponse;
 import com.greytest.dto.PasswordActionResponse;
 import com.greytest.dto.RegisterRequest;
+import com.greytest.dto.RegisterResponse;
 import com.greytest.dto.ResetPasswordRequest;
 import com.greytest.dto.UpdateProfileRequest;
+import com.greytest.dto.VerifyRegistrationRequest;
 import com.greytest.service.AuthService;
 import com.greytest.service.GithubOAuthService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -46,8 +48,13 @@ public class AuthController {
     }
 
     @PostMapping("/register")
-    public LoginResponse register(@Valid @RequestBody RegisterRequest request) {
+    public RegisterResponse register(@Valid @RequestBody RegisterRequest request) {
         return authService.register(request);
+    }
+
+    @PostMapping("/register/verify")
+    public LoginResponse verifyRegistration(@Valid @RequestBody VerifyRegistrationRequest request) {
+        return authService.verifyRegistration(request);
     }
 
     @PostMapping("/login")
