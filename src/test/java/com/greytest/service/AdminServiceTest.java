@@ -648,7 +648,7 @@ class AdminServiceTest {
         AdminDtos.QuotaDto result = service.resetQuota(actor(), 40L);
 
         assertThat(result.used()).isZero();
-        assertThat(result.periodStart()).isEqualTo(LocalDate.of(2026, 11, 26));
+        assertThat(result.periodStart()).isEqualTo(LocalDate.of(2026, 11, 1));
         assertThat(result.resetDate()).isEqualTo(LocalDate.of(2026, 12, 1));
         verify(quotaService).resetUsage(40L);
     }
@@ -1041,5 +1041,57 @@ class AdminServiceTest {
         service.createFeedback(actor(), new AdminDtos.SaveFeedbackRequest("OTHER", "Fallback Item", "Detail", 5, null));
         var inMemoryFeedbacks = service.getUserFeedbacks(actor().getId());
         assertThat(inMemoryFeedbacks).isNotEmpty();
+    }
+
+    @Test
+    void getInvoicesAndOverviewFiltersAndSumsSuccessfulRevenue() {
+        com.greytest.repository.PaymentTransactionRepository paymentRepo = mock(com.greytest.repository.PaymentTransactionRepository.class);
+        AdminService svc = new AdminService(
+                users, projects, unitTests, activities, quotas, quotaService, activityService,
+                businessRules, testPlans, testCases, coverageReports, null, paymentRepo);
+
+        AuthUser customer = new AuthUser();
+        customer.setId(42L);
+        customer.setEmail("buyer@example.com");
+        customer.setFullName("Nguyen Van Buyer");
+        customer.setPhoneNumber("0909123456");
+        when(users.findAllById(any())).thenReturn(List.of(customer));
+
+        com.greytest.entity.PaymentTransaction paid = new com.greytest.entity.PaymentTransaction();
+        paid.setId(1L);
+        paid.setUserId(42L);
+        paid.setOrderId("GT_1001");
+        paid.setTier(UserTier.PRO);
+        paid.setAmount(80_000L);
+        paid.setStatus(com.greytest.entity.enums.PaymentStatus.SUCCESS);
+        paid.setVnpBankCode("NCB");
+        paid.setVnpTransactionNo("VNP999");
+        paid.setCreatedAt(LocalDateTime.of(2026, 12, 3, 10, 0));
+
+        com.greytest.entity.PaymentTransaction failed = new com.greytest.entity.PaymentTransaction();
+        failed.setId(2L);
+        failed.setUserId(42L);
+        failed.setOrderId("GT_1002");
+        failed.setTier(UserTier.PLUS);
+        failed.setAmount(40_000L);
+        failed.setStatus(com.greytest.entity.enums.PaymentStatus.FAILED);
+        failed.setCreatedAt(LocalDateTime.of(2026, 12, 3, 9, 0));
+
+        when(paymentRepo.findAllByOrderByCreatedAtDesc()).thenReturn(List.of(paid, failed));
+
+        var overview = svc.getInvoiceOverview();
+        assertThat(overview.totalTransactions()).isEqualTo(2L);
+        assertThat(overview.successCount()).isEqualTo(1L);
+        assertThat(overview.failedCount()).isEqualTo(1L);
+        assertThat(overview.pendingCount()).isZero();
+        assertThat(overview.totalRevenue()).isEqualTo(80_000L);
+
+        var onlySuccess = svc.getInvoices("SUCCESS", "PRO", "buyer@example.com");
+        assertThat(onlySuccess).hasSize(1);
+        assertThat(onlySuccess.get(0).orderId()).isEqualTo("GT_1001");
+        assertThat(onlySuccess.get(0).userFullName()).isEqualTo("Nguyen Van Buyer");
+
+        var searchByInvoiceCode = svc.getInvoices(null, null, "INV-GT_1001");
+        assertThat(searchByInvoiceCode).hasSize(1);
     }
 }

@@ -23,6 +23,8 @@ import org.springframework.web.bind.annotation.RestController;
 import com.greytest.config.AdminAuthorizationInterceptor;
 import com.greytest.dto.GenerationProgressStage;
 import com.greytest.dto.admin.AdminDtos.ActiveJobDto;
+import com.greytest.dto.admin.AdminDtos.AdminInvoiceDto;
+import com.greytest.dto.admin.AdminDtos.InvoiceOverviewDto;
 import com.greytest.dto.admin.AdminDtos.ActivityDto;
 import com.greytest.dto.admin.AdminDtos.AiRuntimeConfigDto;
 import com.greytest.dto.admin.AdminDtos.BlockIpRequest;
@@ -440,6 +442,19 @@ public class AdminController {
     @GetMapping("/tier-packages")
     public List<TierPackageDto> getTierPackages() {
         return service.getTierPackages();
+    }
+
+    @GetMapping("/invoices")
+    public List<AdminInvoiceDto> getInvoices(
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String tier,
+            @RequestParam(required = false) String search) {
+        return service.getInvoices(status, tier, search);
+    }
+
+    @GetMapping("/invoices/stats")
+    public InvoiceOverviewDto getInvoiceStats() {
+        return service.getInvoiceOverview();
     }
 
     @PostMapping("/tier-packages")

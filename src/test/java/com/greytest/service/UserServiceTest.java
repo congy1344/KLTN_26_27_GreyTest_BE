@@ -132,7 +132,7 @@ class UserServiceTest {
     }
 
     @Test
-    void freeUserPeriodStartUsesAccountRegistrationDate() {
+    void freeUserPeriodStartUsesFirstDayOfMonthAndLastsOneMonth() {
         AuthUser user = new AuthUser();
         user.setId(42L);
         user.setTier(UserTier.FREE);
@@ -150,7 +150,7 @@ class UserServiceTest {
 
         UserQuotaResponse response = userService.currentQuota(user);
 
-        assertThat(response.periodStart()).isEqualTo(LocalDate.of(2026, 11, 26));
+        assertThat(response.periodStart()).isEqualTo(LocalDate.of(2026, 11, 1));
         assertThat(response.resetDate()).isEqualTo(LocalDate.of(2026, 12, 1));
     }
 

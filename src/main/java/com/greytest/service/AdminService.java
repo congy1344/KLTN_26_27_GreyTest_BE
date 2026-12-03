@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,6 +40,8 @@ import com.greytest.dto.admin.AdminDtos.UpdateStageLimitsRequest;
 import com.greytest.dto.admin.AdminDtos.TierPackageDto;
 import com.greytest.dto.admin.AdminDtos.SaveTierPackageRequest;
 import com.greytest.dto.admin.AdminDtos.FeedbackOverviewDto;
+import com.greytest.dto.admin.AdminDtos.AdminInvoiceDto;
+import com.greytest.dto.admin.AdminDtos.InvoiceOverviewDto;
 import com.greytest.dto.admin.AdminDtos.SaveFeedbackRequest;
 import com.greytest.dto.admin.AdminDtos.UpdateFeedbackStatusRequest;
 import com.greytest.dto.admin.AdminDtos.UserFeedbackDto;
@@ -1572,6 +1575,103 @@ public class AdminService {
                 Map.of("action", "DELETE_TIER_PACKAGE", "code", key));
     }
 
+    /**
+     * Truy vấn danh sách hóa đơn & giao dịch thanh toán VNPay cho quản trị viên (kèm thông tin khách hàng, lọc theo trạng thái, gói và từ khóa).
+     */
+    @Transactional(readOnly = true)
+    public List<AdminInvoiceDto> getInvoices(String status, String tier, String search) {
+        if (paymentTransactions == null) {
+            return List.of();
+        }
+        List<com.greytest.entity.PaymentTransaction> txns = paymentTransactions.findAllByOrderByCreatedAtDesc();
+        if (txns.isEmpty()) {
+            return List.of();
+        }
+        Set<Long> userIds = txns.stream()
+                .map(com.greytest.entity.PaymentTransaction::getUserId)
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        Map<Long, AuthUser> userMap = (users != null && !userIds.isEmpty())
+                ? users.findAllById(userIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(AuthUser::getId, u -> u, (a, b) -> a))
+                : Map.of();
+
+        String normStatus = (status != null && !status.isBlank()) ? status.trim().toUpperCase() : null;
+        String normTier = (tier != null && !tier.isBlank()) ? tier.trim().toUpperCase() : null;
+        String normSearch = (search != null && !search.isBlank()) ? search.trim().toLowerCase() : null;
+
+        List<AdminInvoiceDto> result = new ArrayList<>();
+        for (com.greytest.entity.PaymentTransaction txn : txns) {
+            if (normStatus != null && (txn.getStatus() == null || !normStatus.equals(txn.getStatus().name()))) {
+                continue;
+            }
+            if (normTier != null && (txn.getTier() == null || !normTier.equals(txn.getTier().name()))) {
+                continue;
+            }
+            AuthUser u = userMap.get(txn.getUserId());
+            String email = u != null ? u.getEmail() : null;
+            String fullName = u != null ? u.getFullName() : null;
+            String phone = u != null ? u.getPhoneNumber() : null;
+
+            if (normSearch != null) {
+                String haystack = String.join(" ",
+                        txn.getOrderId() != null ? txn.getOrderId() : "",
+                        "inv-" + (txn.getOrderId() != null ? txn.getOrderId() : ""),
+                        txn.getVnpTransactionNo() != null ? txn.getVnpTransactionNo() : "",
+                        txn.getVnpBankCode() != null ? txn.getVnpBankCode() : "",
+                        email != null ? email : "",
+                        fullName != null ? fullName : "").toLowerCase();
+                if (!haystack.contains(normSearch)) {
+                    continue;
+                }
+            }
+
+            result.add(new AdminInvoiceDto(
+                    txn.getId(),
+                    txn.getUserId(),
+                    email,
+                    fullName,
+                    phone,
+                    txn.getOrderId(),
+                    txn.getTier(),
+                    txn.getAmount() != null ? txn.getAmount() : 0L,
+                    txn.getStatus(),
+                    txn.getVnpTxnRef(),
+                    txn.getVnpTransactionNo(),
+                    txn.getVnpBankCode(),
+                    txn.getVnpResponseCode(),
+                    txn.getCreatedAt(),
+                    txn.getUpdatedAt()));
+        }
+        return result;
+    }
+
+    /**
+     * Tổng hợp chỉ số hóa đơn & doanh thu thanh toán thành công cho trang quản lý hóa đơn Admin.
+     */
+    @Transactional(readOnly = true)
+    public InvoiceOverviewDto getInvoiceOverview() {
+        if (paymentTransactions == null) {
+            return new InvoiceOverviewDto(0, 0, 0, 0, 0);
+        }
+        List<com.greytest.entity.PaymentTransaction> txns = paymentTransactions.findAllByOrderByCreatedAtDesc();
+        long successCount = 0;
+        long failedCount = 0;
+        long pendingCount = 0;
+        long totalRevenue = 0;
+        for (com.greytest.entity.PaymentTransaction txn : txns) {
+            if (txn.getStatus() == com.greytest.entity.enums.PaymentStatus.SUCCESS) {
+                successCount++;
+                totalRevenue += txn.getAmount() != null ? txn.getAmount() : 0L;
+            } else if (txn.getStatus() == com.greytest.entity.enums.PaymentStatus.FAILED) {
+                failedCount++;
+            } else {
+                pendingCount++;
+            }
+        }
+        return new InvoiceOverviewDto(txns.size(), successCount, failedCount, pendingCount, totalRevenue);
+    }
+
     private Runnable retryTask(Long projectId, GenerationProgressStage stage) {
         return switch (stage) {
             case BUSINESS_RULE -> () -> businessRuleService.generate(projectId, (String) null, true);
@@ -2150,9 +2250,16 @@ public class AdminService {
         if (quota == null) {
             quota = quotaService.current(user.getId());
         }
+        UserTier rawTier = user.getTier() != null ? user.getTier() : UserTier.FREE;
+        UserTier effectiveTier = quotaService != null
+                ? quotaService.resolveEffectiveTier(user.getId(), rawTier)
+                : rawTier;
+        if (effectiveTier == null) {
+            effectiveTier = rawTier;
+        }
         return new UserSummaryDto(
                 user.getId(), user.getEmail(), user.getFullName(), user.getRole(),
-                user.getTier() != null ? user.getTier() : UserTier.FREE,
+                effectiveTier,
                 Boolean.TRUE.equals(user.getEnabled()), toInstant(user.getCreatedAt()),
                 activities.countByUserIdAndActionTypeIn(user.getId(), GENERATION_ACTIONS),
                 activities.findFirstByUserIdOrderByCreatedAtDesc(user.getId())
@@ -2162,26 +2269,36 @@ public class AdminService {
 
     private QuotaDto toQuota(UsageQuota quota, AuthUser user) {
         if (quota == null) {
-            return new QuotaDto(100, 0, 100, java.time.LocalDate.now(), java.time.LocalDate.now().plusMonths(1), false);
+            return new QuotaDto(100, 0, 100, java.time.LocalDate.now().withDayOfMonth(1), java.time.LocalDate.now().withDayOfMonth(1).plusMonths(1), false);
         }
         Integer limit = quota.getQuotaLimit();
         Integer remaining = limit == null ? null : Math.max(limit - quota.getQuotaUsed(), 0);
-        java.time.LocalDate cycleStart = quota.getPeriodStart();
+        UserTier rawTier = user != null && user.getTier() != null ? user.getTier() : UserTier.FREE;
+        UserTier tier = (quotaService != null && user != null)
+                ? quotaService.resolveEffectiveTier(user.getId(), rawTier)
+                : rawTier;
+        if (tier == null) {
+            tier = rawTier;
+        }
+        java.time.LocalDate periodStart = quota.getPeriodStart();
         java.time.LocalDate resetDate = null;
-        if (cycleStart != null) {
-            String resetCycle = quotaService != null ? quotaService.resolveResetCycle(quota) : "MONTHLY";
-            if ("DAILY".equals(resetCycle)) {
-                resetDate = cycleStart.plusDays(1);
-            } else if ("WEEKLY".equals(resetCycle)) {
-                resetDate = cycleStart.plusWeeks(1);
+        if (periodStart != null) {
+            String cycle = (tier == UserTier.PLUS || tier == UserTier.PRO)
+                    ? (quotaService != null ? quotaService.resolveBillingCycle(tier) : null)
+                    : (quotaService != null ? quotaService.resolveResetCycle(quota) : null);
+            if (cycle == null || cycle.isBlank()) {
+                cycle = "MONTHLY";
+            }
+            if ("DAILY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusDays(1);
+            } else if ("WEEKLY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusWeeks(1);
+            } else if ("YEARLY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusYears(1);
             } else {
-                resetDate = cycleStart.plusMonths(1);
+                resetDate = periodStart.plusMonths(1);
             }
         }
-        UserTier tier = user != null && user.getTier() != null ? user.getTier() : UserTier.FREE;
-        java.time.LocalDate periodStart = (tier == UserTier.FREE && user != null && user.getCreatedAt() != null)
-                ? user.getCreatedAt().toLocalDate()
-                : cycleStart;
         return new QuotaDto(limit, quota.getQuotaUsed(), remaining,
                 periodStart, resetDate,
                 limit != null && quota.getQuotaUsed() >= limit);

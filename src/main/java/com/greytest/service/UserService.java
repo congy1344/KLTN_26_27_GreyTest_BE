@@ -63,8 +63,8 @@ public class UserService {
      */
     @Transactional
     public UserQuotaResponse currentQuota(AuthUser currentUser) {
+        UsageQuota quota = quotaService.current(currentUser.getId());
         AuthUser user = users.findById(currentUser.getId()).orElse(currentUser);
-        UsageQuota quota = quotaService.current(user.getId());
         return toQuotaResponse(user, quota);
     }
 
@@ -88,24 +88,28 @@ public class UserService {
         UserTier tier = user != null && user.getTier() != null ? user.getTier() : UserTier.FREE;
         Integer limit = quota.getQuotaLimit();
         Integer remaining = limit == null ? null : Math.max(limit - quota.getQuotaUsed(), 0);
-        String resetCycle = quotaService != null ? quotaService.resolveResetCycle(quota.getUserId()) : null;
-        if (resetCycle == null) {
-            resetCycle = "MONTHLY";
+        String cycle;
+        if (tier == UserTier.PLUS || tier == UserTier.PRO) {
+            cycle = quotaService != null ? quotaService.resolveBillingCycle(tier) : null;
+        } else {
+            cycle = quotaService != null ? quotaService.resolveResetCycle(quota.getUserId()) : null;
         }
+        if (cycle == null || cycle.isBlank()) {
+            cycle = "MONTHLY";
+        }
+        LocalDate periodStart = quota.getPeriodStart();
         LocalDate resetDate = null;
-        if (quota.getPeriodStart() != null) {
-            if ("DAILY".equals(resetCycle)) {
-                resetDate = quota.getPeriodStart().plusDays(1);
-            } else if ("WEEKLY".equals(resetCycle)) {
-                resetDate = quota.getPeriodStart().plusWeeks(1);
+        if (periodStart != null) {
+            if ("DAILY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusDays(1);
+            } else if ("WEEKLY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusWeeks(1);
+            } else if ("YEARLY".equalsIgnoreCase(cycle)) {
+                resetDate = periodStart.plusYears(1);
             } else {
-                resetDate = quota.getPeriodStart().plusMonths(1);
+                resetDate = periodStart.plusMonths(1);
             }
         }
-        // Thời hạn bắt đầu của gói FREE tính theo ngày đăng ký tài khoản
-        LocalDate periodStart = (tier == UserTier.FREE && user != null && user.getCreatedAt() != null)
-                ? user.getCreatedAt().toLocalDate()
-                : quota.getPeriodStart();
         return new UserQuotaResponse(
                 tier,
                 limit,

@@ -244,21 +244,78 @@ class UsageQuotaServiceTest {
     }
 
     @Test
-    void proTierResetsOnWeeklyCycle() {
-        UsageQuota pro = new UsageQuota();
-        pro.setUserId(8L);
-        pro.setQuotaLimit(300);
-        pro.setQuotaUsed(100);
-        // Bắt đầu 10 ngày trước (ngày 11/08), vượt quá 1 tuần
-        pro.setPeriodStart(LocalDate.of(2026, 8, 11));
-        AtomicReference<UsageQuota> stored = new AtomicReference<>(pro);
+    void paidTierKeepsSubscriptionStartDateAcrossCalendarMonthAndExpiresToFreeOnDueDate() {
+        AuthUser user = new AuthUser();
+        user.setId(8L);
+        user.setTier(UserTier.PRO);
+        AuthUserRepository users = mock(AuthUserRepository.class);
+        when(users.findById(8L)).thenReturn(Optional.of(user));
+
+        TierPackageRepository packages = mock(TierPackageRepository.class);
+        when(packages.findById("PRO")).thenReturn(Optional.of(
+                new TierPackage("PRO", "Gói PRO", 80_000L, "MONTHLY", 300, 8, "", "", true, "MONTHLY")));
+        when(packages.findById("FREE")).thenReturn(Optional.of(
+                new TierPackage("FREE", "Gói FREE", 0L, "MONTHLY", 100, 2, "", "", true, "MONTHLY")));
+
+        // Đăng ký ngày 21/08/2026 -> hết hạn ngày 21/09/2026
+        AtomicReference<UsageQuota> stored = new AtomicReference<>(quota(300, 120, LocalDate.of(2026, 8, 21)));
+        stored.get().setUserId(8L);
+
+        // Ngày 05/09/2026 (đã sang tháng 9 nhưng chưa tới hạn 21/09): giữ nguyên ngày đăng ký 21/08 và số lượt đã dùng
+        Clock sept5 = Clock.fixed(Instant.parse("2026-09-05T00:00:00Z"), ZoneOffset.UTC);
+        UsageQuotaService beforeExpiry = new UsageQuotaService(repository(stored), null, 100, 200, 300, sept5, "real");
+        beforeExpiry.setUserRepository(users);
+        beforeExpiry.setTierPackageRepository(packages);
+
+        UsageQuota activePaid = beforeExpiry.current(8L);
+        assertThat(user.getTier()).isEqualTo(UserTier.PRO);
+        assertThat(activePaid.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 21));
+        assertThat(activePaid.getQuotaUsed()).isEqualTo(120);
+        assertThat(activePaid.getQuotaLimit()).isEqualTo(300);
+
+        // Ngày 21/09/2026 (đến hạn 1 tháng mà chưa gia hạn): tự động hạ về FREE theo chu kỳ đầu tháng 01/09
+        Clock sept21 = Clock.fixed(Instant.parse("2026-09-21T00:00:00Z"), ZoneOffset.UTC);
+        UsageQuotaService onExpiry = new UsageQuotaService(repository(stored), null, 100, 200, 300, sept21, "real");
+        onExpiry.setUserRepository(users);
+        onExpiry.setTierPackageRepository(packages);
+
+        UsageQuota downgraded = onExpiry.current(8L);
+        assertThat(user.getTier()).isEqualTo(UserTier.FREE);
+        verify(users).save(user);
+        assertThat(downgraded.getQuotaLimit()).isEqualTo(100);
+        assertThat(downgraded.getPeriodStart()).isEqualTo(LocalDate.of(2026, 9, 1));
+        assertThat(downgraded.getQuotaUsed()).isZero();
+    }
+
+    @Test
+    void upgradingUserWithStalePreviousMonthQuotaDoesNotDowngradeNewlySavedPaidTier() {
+        AuthUser user = new AuthUser();
+        user.setId(8L);
+        // Mô phỏng UserService.upgradeToTier đã lưu tier = PRO trước khi gọi quotaService.upgradeToPro
+        user.setTier(UserTier.PRO);
+        AuthUserRepository users = mock(AuthUserRepository.class);
+        when(users.findById(8L)).thenReturn(Optional.of(user));
+
+        TierPackageRepository packages = mock(TierPackageRepository.class);
+        when(packages.findById("PRO")).thenReturn(Optional.of(
+                new TierPackage("PRO", "Gói PRO", 80_000L, "MONTHLY", 500, 8, "", "", true, "MONTHLY")));
+
+        // Quota cũ từ tháng 06/2026 vẫn nằm trong DB
+        UsageQuota staleQuota = quota(100, 80, LocalDate.of(2026, 6, 1));
+        staleQuota.setUserId(8L);
+        AtomicReference<UsageQuota> stored = new AtomicReference<>(staleQuota);
+
         UsageQuotaService service = new UsageQuotaService(repository(stored), null, 100, 200, 300, AUGUST, "real");
+        service.setUserRepository(users);
+        service.setTierPackageRepository(packages);
 
-        UsageQuota current = service.current(8L);
+        UsageQuota upgraded = service.upgradeToPro(8L);
 
-        // PRO là chu kỳ tuần (300 lượt/tuần), do đó được reset sau 1 tuần
-        assertThat(current.getQuotaUsed()).isZero();
-        assertThat(current.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 21));
+        assertThat(user.getTier()).isEqualTo(UserTier.PRO);
+        org.mockito.Mockito.verify(users, org.mockito.Mockito.never()).save(any());
+        assertThat(upgraded.getQuotaLimit()).isEqualTo(500);
+        assertThat(upgraded.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 21));
+        assertThat(upgraded.getQuotaUsed()).isZero();
     }
 
     @Test
@@ -300,14 +357,15 @@ class UsageQuotaServiceTest {
     }
 
     @Test
-    void weeklyTierPackageResetsUsageAfterSevenDays() {
+    void weeklyPaidPackageExpiresToFreeAfterSevenDaysWithinSameMonthKeepingUsage() {
         AtomicReference<UsageQuota> stored = new AtomicReference<>(quota(200, 150, LocalDate.of(2026, 8, 10)));
         UsageQuotaService service = serviceWithTier(stored, UserTier.PLUS, "WEEKLY");
 
         UsageQuota current = service.current(7L);
 
-        assertThat(current.getQuotaUsed()).isZero();
-        assertThat(current.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 21));
+        assertThat(current.getQuotaLimit()).isEqualTo(100);
+        assertThat(current.getQuotaUsed()).isEqualTo(150);
+        assertThat(current.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 1));
     }
 
     @Test
@@ -334,9 +392,9 @@ class UsageQuotaServiceTest {
     }
 
     @Test
-    void dailyTierPackageResetsUsageAfterOneDay() {
+    void freeDailyResetCycleResetsUsageAfterOneDay() {
         AtomicReference<UsageQuota> stored = new AtomicReference<>(quota(50, 40, LocalDate.of(2026, 8, 20)));
-        UsageQuotaService service = serviceWithTierAndResetCycle(stored, UserTier.PLUS, "MONTHLY", "DAILY");
+        UsageQuotaService service = serviceWithTierAndResetCycle(stored, UserTier.FREE, "MONTHLY", "DAILY");
 
         UsageQuota current = service.current(7L);
 
@@ -345,14 +403,15 @@ class UsageQuotaServiceTest {
     }
 
     @Test
-    void dailyTierPackageKeepsUsageOnSameDay() {
-        AtomicReference<UsageQuota> stored = new AtomicReference<>(quota(50, 30, LocalDate.of(2026, 8, 21)));
-        UsageQuotaService service = serviceWithTierAndResetCycle(stored, UserTier.PLUS, "MONTHLY", "DAILY");
+    void checkQuotaAvailableAllowsFreeUserWhenNewMonthStartsWithoutWriteLock() {
+        UsageQuota staleExceeded = quota(2, 2, LocalDate.of(2026, 7, 1));
+        UsageQuotaRepository repo = repository(new AtomicReference<>(staleExceeded));
+        UsageQuotaService service = new UsageQuotaService(repo, null, 2, 300, AUGUST, "real");
 
-        UsageQuota current = service.current(7L);
+        service.checkQuotaAvailable(7L);
 
-        assertThat(current.getQuotaUsed()).isEqualTo(30);
-        assertThat(current.getPeriodStart()).isEqualTo(LocalDate.of(2026, 8, 21));
+        verify(repo).findByUserId(7L);
+        verify(repo, org.mockito.Mockito.never()).findByUserIdForUpdate(any());
     }
 
     private UsageQuotaService serviceWithTierAndResetCycle(AtomicReference<UsageQuota> stored, UserTier tier, String cycle, String resetCycle) {

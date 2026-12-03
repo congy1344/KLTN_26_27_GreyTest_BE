@@ -572,4 +572,30 @@ public final class AdminDtos {
                         WafStatusDto rateLimit,
                         List<ServerRequestLogDto> recentRequests) {
         }
+
+        public record AdminInvoiceDto(
+                        Long id,
+                        Long userId,
+                        String userEmail,
+                        String userFullName,
+                        String userPhoneNumber,
+                        String orderId,
+                        UserTier tier,
+                        long amount,
+                        com.greytest.entity.enums.PaymentStatus status,
+                        String vnpTxnRef,
+                        String vnpTransactionNo,
+                        String vnpBankCode,
+                        String vnpResponseCode,
+                        java.time.LocalDateTime createdAt,
+                        java.time.LocalDateTime updatedAt) {
+        }
+
+        public record InvoiceOverviewDto(
+                        long totalTransactions,
+                        long successCount,
+                        long failedCount,
+                        long pendingCount,
+                        long totalRevenue) {
+        }
 }

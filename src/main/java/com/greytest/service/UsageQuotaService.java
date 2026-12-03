@@ -49,7 +49,7 @@ public class UsageQuotaService {
     /**
      * Chu kỳ reset quota lấy từ trường resetCycle của gói user đang dùng (admin sửa được
      * trong trang Gói). Hỗ trợ DAILY (hàng ngày), WEEKLY (hàng tuần), MONTHLY (hàng tháng).
-     * Khi chưa có dữ liệu gói (unit test dựng tay, DB trống) thì giữ cách suy luận cũ theo hạn mức.
+     * Khi chưa có dữ liệu gói (unit test dựng tay, DB trống) thì mặc định MONTHLY.
      */
     public String resolveResetCycle(Long userId) {
         String configured = configuredResetCycle(userId);
@@ -65,10 +65,89 @@ public class UsageQuotaService {
         if (configured != null) {
             return configured;
         }
-        boolean isWeekly = quota.getQuotaLimit() != null
-                && (quota.getQuotaLimit().equals(getPlusLimit()) || quota.getQuotaLimit().equals(getProLimit())
-                        || quota.getQuotaLimit() > defaultLimit);
-        return isWeekly ? "WEEKLY" : "MONTHLY";
+        return "MONTHLY";
+    }
+
+    /**
+     * Chu kỳ gia hạn (Billing Cycle) của gói trả phí (PLUS/PRO): mặc định MONTHLY, hỗ trợ WEEKLY/MONTHLY/YEARLY.
+     */
+    public String resolveBillingCycle(com.greytest.entity.enums.UserTier tier) {
+        if (tier == null || tier == com.greytest.entity.enums.UserTier.FREE) {
+            return "MONTHLY";
+        }
+        if (tierPackageRepository != null) {
+            String configured = tierPackageRepository.findById(tier.name())
+                    .map(pkg -> pkg.getCycle() != null && !pkg.getCycle().isBlank()
+                            ? pkg.getCycle().trim().toUpperCase()
+                            : null)
+                    .orElse(null);
+            if (configured != null) {
+                return configured;
+            }
+        }
+        return "MONTHLY";
+    }
+
+    /**
+     * Tính ngày kết thúc chu kỳ (ngày làm mới với FREE hoặc ngày hết hạn với PLUS/PRO).
+     */
+    public LocalDate computePeriodEnd(LocalDate periodStart, String cycle) {
+        if (periodStart == null) {
+            return null;
+        }
+        String normalized = cycle != null ? cycle.trim().toUpperCase() : "MONTHLY";
+        if ("DAILY".equals(normalized)) {
+            return periodStart.plusDays(1);
+        }
+        if ("WEEKLY".equals(normalized)) {
+            return periodStart.plusWeeks(1);
+        }
+        if ("YEARLY".equals(normalized)) {
+            return periodStart.plusYears(1);
+        }
+        return periodStart.plusMonths(1);
+    }
+
+    /**
+     * Xác định gói hiệu lực thực tế ở chế độ chỉ đọc (nếu gói PLUS/PRO đã quá hạn nhưng chưa qua luồng ghi thì trả về FREE).
+     */
+    public com.greytest.entity.enums.UserTier resolveEffectiveTier(
+            Long userId, com.greytest.entity.enums.UserTier rawTier) {
+        com.greytest.entity.enums.UserTier tier = rawTier != null ? rawTier : com.greytest.entity.enums.UserTier.FREE;
+        if (tier != com.greytest.entity.enums.UserTier.PLUS && tier != com.greytest.entity.enums.UserTier.PRO) {
+            return com.greytest.entity.enums.UserTier.FREE;
+        }
+        if (userId == null) {
+            return tier;
+        }
+        UsageQuota existing = repository.findByUserId(userId).orElse(null);
+        if (existing == null || existing.getPeriodStart() == null) {
+            return tier;
+        }
+        LocalDate expiryDate = computePeriodEnd(existing.getPeriodStart(), resolveBillingCycle(tier));
+        if (expiryDate != null && !LocalDate.now(clock).isBefore(expiryDate)) {
+            return com.greytest.entity.enums.UserTier.FREE;
+        }
+        return tier;
+    }
+
+    private com.greytest.entity.enums.UserTier resolveUserTier(UsageQuota quota) {
+        Long userId = quota != null ? quota.getUserId() : null;
+        if (userRepository != null && userId != null) {
+            com.greytest.entity.enums.UserTier dbTier = userRepository.findById(userId)
+                    .map(com.greytest.entity.AuthUser::getTier)
+                    .orElse(com.greytest.entity.enums.UserTier.FREE);
+            return dbTier != null ? dbTier : com.greytest.entity.enums.UserTier.FREE;
+        }
+        if (quota != null && quota.getQuotaLimit() != null) {
+            if (quota.getQuotaLimit().equals(getProLimit()) || quota.getQuotaLimit() > getPlusLimit()) {
+                return com.greytest.entity.enums.UserTier.PRO;
+            }
+            if (quota.getQuotaLimit().equals(getPlusLimit()) || quota.getQuotaLimit() > defaultLimit) {
+                return com.greytest.entity.enums.UserTier.PLUS;
+            }
+        }
+        return com.greytest.entity.enums.UserTier.FREE;
     }
 
     private String configuredResetCycle(Long userId) {
@@ -92,7 +171,42 @@ public class UsageQuotaService {
                 .orElse(null);
     }
 
-    private void applyCycleRollOver(UsageQuota quota, LocalDate today) {
+    /**
+     * Áp dụng quy tắc chu kỳ gói:
+     * - Gói FREE: bắt đầu từ ngày 1 đầu tháng (kéo dài 1 tháng) và tự làm mới sang tháng mới.
+     * - Gói PLUS/PRO: bắt đầu tính từ ngày đăng ký; khi đến/quá ngày hết hạn mà chưa gia hạn
+     *   thì tự động hạ tài khoản về gói FREE theo chu kỳ đầu tháng hiện tại.
+     */
+    private void applyCycleRollOver(UsageQuota quota, LocalDate today, boolean persistUserDowngrade) {
+        com.greytest.entity.enums.UserTier tier = resolveUserTier(quota);
+        if (tier == com.greytest.entity.enums.UserTier.PLUS || tier == com.greytest.entity.enums.UserTier.PRO) {
+            if (quota.getPeriodStart() == null) {
+                quota.setPeriodStart(today);
+                return;
+            }
+            LocalDate expiryDate = computePeriodEnd(quota.getPeriodStart(), resolveBillingCycle(tier));
+            if (expiryDate != null && !today.isBefore(expiryDate)) {
+                // Gói trả phí đã hết hạn mà chưa gia hạn -> tự động hạ về FREE
+                if (persistUserDowngrade && userRepository != null && quota.getUserId() != null) {
+                    userRepository.findById(quota.getUserId()).ifPresent(user -> {
+                        if (user.getTier() != com.greytest.entity.enums.UserTier.FREE) {
+                            user.setTier(com.greytest.entity.enums.UserTier.FREE);
+                            userRepository.save(user);
+                        }
+                    });
+                }
+                LocalDate freeMonthStart = today.withDayOfMonth(1);
+                boolean startedBeforeCurrentMonth = quota.getPeriodStart().isBefore(freeMonthStart);
+                quota.setQuotaLimit(resolveTierLimit("FREE", defaultLimit));
+                quota.setPeriodStart(freeMonthStart);
+                if (startedBeforeCurrentMonth) {
+                    quota.setQuotaUsed(0);
+                }
+            }
+            return;
+        }
+
+        // Gói FREE: mặc định bắt đầu ngày 1 đầu tháng và kéo dài 1 tháng (hỗ trợ DAILY/WEEKLY nếu Admin cấu hình riêng)
         String resetCycle = resolveResetCycle(quota);
         if ("DAILY".equals(resetCycle)) {
             if (quota.getPeriodStart() == null || !today.isBefore(quota.getPeriodStart().plusDays(1))) {
@@ -105,7 +219,6 @@ public class UsageQuotaService {
                 quota.setQuotaUsed(0);
             }
         } else {
-            // MONTHLY
             LocalDate periodStart = today.withDayOfMonth(1);
             if (quota.getPeriodStart() == null || quota.getPeriodStart().isBefore(periodStart)) {
                 quota.setPeriodStart(periodStart);
@@ -184,7 +297,7 @@ public class UsageQuotaService {
 
     @Transactional
     public UsageQuota upgradeToPlus(Long userId) {
-        UsageQuota quota = currentForUpdate(userId);
+        UsageQuota quota = lockOrCreateQuota(userId);
         quota.setQuotaLimit(resolveTierLimit("PLUS", plusLimit));
         quota.setPeriodStart(LocalDate.now(clock));
         quota.setQuotaUsed(0);
@@ -193,7 +306,7 @@ public class UsageQuotaService {
 
     @Transactional
     public UsageQuota upgradeToPro(Long userId) {
-        UsageQuota quota = currentForUpdate(userId);
+        UsageQuota quota = lockOrCreateQuota(userId);
         quota.setQuotaLimit(resolveTierLimit("PRO", proLimit));
         quota.setPeriodStart(LocalDate.now(clock));
         quota.setQuotaUsed(0);
@@ -228,9 +341,12 @@ public class UsageQuotaService {
     public UsageQuota resetUsage(Long userId) {
         UsageQuota quota = currentForUpdate(userId);
         quota.setQuotaUsed(0);
-        String resetCycle = resolveResetCycle(quota);
-        if (!"DAILY".equals(resetCycle) && !"WEEKLY".equals(resetCycle)) {
-            quota.setPeriodStart(LocalDate.now(clock).withDayOfMonth(1));
+        com.greytest.entity.enums.UserTier tier = resolveUserTier(quota);
+        if (tier == com.greytest.entity.enums.UserTier.FREE) {
+            String resetCycle = resolveResetCycle(quota);
+            if (!"DAILY".equals(resetCycle) && !"WEEKLY".equals(resetCycle)) {
+                quota.setPeriodStart(LocalDate.now(clock).withDayOfMonth(1));
+            }
         }
         return repository.save(quota);
     }
@@ -315,9 +431,18 @@ public class UsageQuotaService {
         if ("mock".equalsIgnoreCase(llmProvider)) {
             return;
         }
-        UsageQuota quota = repository.findByUserId(userId)
-                .orElse(null);
-        if (quota != null && quota.getQuotaLimit() != null && quota.getQuotaUsed() >= quota.getQuotaLimit()) {
+        UsageQuota existing = repository.findByUserId(userId).orElse(null);
+        if (existing == null) {
+            return;
+        }
+        UsageQuota snapshot = new UsageQuota();
+        snapshot.setId(existing.getId());
+        snapshot.setUserId(existing.getUserId());
+        snapshot.setQuotaLimit(existing.getQuotaLimit());
+        snapshot.setQuotaUsed(existing.getQuotaUsed());
+        snapshot.setPeriodStart(existing.getPeriodStart());
+        applyCycleRollOver(snapshot, LocalDate.now(clock), false);
+        if (snapshot.getQuotaLimit() != null && snapshot.getQuotaUsed() >= snapshot.getQuotaLimit()) {
             throw new UsageQuotaExceededException(
                     "Bạn đã sử dụng hết quota LLM. Vui lòng nâng cấp gói hoặc liên hệ quản trị viên.");
         }
@@ -356,11 +481,11 @@ public class UsageQuotaService {
         snapshot.setQuotaLimit(existing.getQuotaLimit());
         snapshot.setQuotaUsed(existing.getQuotaUsed());
         snapshot.setPeriodStart(existing.getPeriodStart());
-        applyCycleRollOver(snapshot, today);
+        applyCycleRollOver(snapshot, today, false);
         return snapshot;
     }
 
-    private UsageQuota currentForUpdate(Long userId) {
+    private UsageQuota lockOrCreateQuota(Long userId) {
         LocalDate today = LocalDate.now(clock);
         LocalDate periodStart = today.withDayOfMonth(1);
         // `synchronized` không đủ: transaction commit sau khi rời method, nên hai luồng có thể cùng thấy "chưa có dòng"
@@ -369,10 +494,14 @@ public class UsageQuotaService {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
             repository.insertIfMissing(userId, resolveTierLimit("FREE", defaultLimit), periodStart);
         }
-        UsageQuota quota = repository.findByUserIdForUpdate(userId)
+        return repository.findByUserIdForUpdate(userId)
                 .orElseGet(() -> newQuota(userId, periodStart));
+    }
 
-        applyCycleRollOver(quota, today);
+    private UsageQuota currentForUpdate(Long userId) {
+        LocalDate today = LocalDate.now(clock);
+        UsageQuota quota = lockOrCreateQuota(userId);
+        applyCycleRollOver(quota, today, !org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly());
         return repository.save(quota);
     }
 
