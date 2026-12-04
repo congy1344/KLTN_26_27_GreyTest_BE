@@ -1070,6 +1070,110 @@ class SourceUpdateServiceTest {
         }
     }
 
+    @Test
+    void applySourceChangesEncryptsCandidateRevisionForEncryptedProject(
+            @org.junit.jupiter.api.io.TempDir Path root) throws Exception {
+        Path snapshot = root.resolve("candidate-rev");
+        MethodSourceFixture fixture = methodSourceFixture(snapshot, SourceUpdateReviewStatus.PENDING,
+                "int calculateDiscount() { return 10; }");
+        fixture.update().setStatus(SourceUpdateStatus.ANALYZED);
+
+        var keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+        keyGen.init(256);
+        var props = new com.greytest.config.StorageEncryptionProperties();
+        props.setEncryptionEnabled(true);
+        props.setKek(java.util.Base64.getEncoder().encodeToString(keyGen.generateKey().getEncoded()));
+        props.setKekVersion("v1");
+        var encService = new com.greytest.service.storage.encryption.StorageEncryptionService(props);
+        encService.validateConfiguration();
+        var dek = encService.generateDek();
+        service.setStorageEncryptionService(encService);
+
+        Project project = project(10L, 1L);
+        project.setStorageEncrypted(true);
+        project.setEncryptedDek(encService.wrapDek(dek));
+        when(projectRepository.findById(10L)).thenReturn(Optional.of(project));
+
+        SourceRevision candidate = new SourceRevision();
+        candidate.setId(102L);
+        candidate.setStoragePath(snapshot.toString());
+        candidate.setStorageEncrypted(false);
+        when(sourceRevisionRepository.findById(102L)).thenReturn(Optional.of(candidate));
+
+        service.applySourceChanges(10L, 200L, user(1L));
+
+        assertThat(candidate.getStorageEncrypted()).isTrue();
+        assertThat(project.getStoragePath()).isEqualTo(snapshot.toString());
+        assertThat(project.getActiveSourceRevisionId()).isEqualTo(102L);
+        verify(sourceRevisionRepository).save(candidate);
+        verify(storageService).delete(root.resolve("candidate-rev.bak"));
+        Path encryptedFile = snapshot.resolve(fixture.javaClass().getFilePath());
+        assertThat(java.nio.file.Files.readAllBytes(encryptedFile)).startsWith((byte) 'G', (byte) 'T', (byte) '_', (byte) 'E');
+
+        var workspaces = new com.greytest.service.storage.workspace.StorageWorkspaceService(
+                root.resolve("storage").toString(), encService, projectRepository);
+        try (var ws = workspaces.acquireWorkspace(project)) {
+            assertThat(java.nio.file.Files.readString(ws.getPath().resolve(fixture.javaClass().getFilePath())))
+                    .contains("int calculateDiscount() { return 10; }");
+        }
+    }
+
+    @Test
+    void applySourceChangesRestoresPlaintextBackupWhenTransactionRollsBack(
+            @org.junit.jupiter.api.io.TempDir Path root) throws Exception {
+        Path snapshot = root.resolve("candidate-rev");
+        MethodSourceFixture fixture = methodSourceFixture(snapshot, SourceUpdateReviewStatus.PENDING,
+                "int calculateDiscount() { return 10; }");
+        fixture.update().setStatus(SourceUpdateStatus.ANALYZED);
+
+        var keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+        keyGen.init(256);
+        var props = new com.greytest.config.StorageEncryptionProperties();
+        props.setEncryptionEnabled(true);
+        props.setKek(java.util.Base64.getEncoder().encodeToString(keyGen.generateKey().getEncoded()));
+        props.setKekVersion("v1");
+        var encService = new com.greytest.service.storage.encryption.StorageEncryptionService(props);
+        encService.validateConfiguration();
+        var dek = encService.generateDek();
+        service.setStorageEncryptionService(encService);
+
+        Project project = project(10L, 1L);
+        project.setStorageEncrypted(true);
+        project.setEncryptedDek(encService.wrapDek(dek));
+        when(projectRepository.findById(10L)).thenReturn(Optional.of(project));
+
+        SourceRevision candidate = new SourceRevision();
+        candidate.setId(102L);
+        candidate.setStoragePath(snapshot.toString());
+        candidate.setStorageEncrypted(false);
+        when(sourceRevisionRepository.findById(102L)).thenReturn(Optional.of(candidate));
+        when(sourceUpdateRepository.save(any(SourceUpdate.class)))
+                .thenThrow(new IllegalStateException("database write failed"));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            Path target = invocation.getArgument(0);
+            if (java.nio.file.Files.exists(target)) {
+                try (var walk = java.nio.file.Files.walk(target)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+                }
+            }
+            return null;
+        }).when(storageService).delete(any(Path.class));
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertThatThrownBy(() -> service.applySourceChanges(10L, 200L, user(1L)))
+                    .isInstanceOf(IllegalStateException.class);
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            Path sourceFile = snapshot.resolve(fixture.javaClass().getFilePath());
+            assertThat(java.nio.file.Files.readString(sourceFile)).contains("int calculateDiscount() { return 10; }");
+            assertThat(root.resolve("candidate-rev.bak")).doesNotExist();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
     private MethodSourceFixture methodSourceFixture(Path snapshot, SourceUpdateReviewStatus decision,
             String afterData) throws Exception {
         when(projectRepository.findById(10L)).thenReturn(Optional.of(project(10L, 1L)));

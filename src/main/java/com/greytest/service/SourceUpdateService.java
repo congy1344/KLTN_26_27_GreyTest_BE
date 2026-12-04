@@ -937,6 +937,7 @@ public class SourceUpdateService {
         methodItems.stream().filter(i -> i.getAction() != SourceUpdateAction.REMOVE).forEach(i -> applyMethodUpdate(projectId, i));
         synchronizeChangedSource(projectId, methodItems, scanned);
 
+        encryptCandidateIfNeeded(project, candidate);
         project.setStoragePath(candidate.getStoragePath());
         project.setActiveSourceRevisionId(candidate.getId());
         project.setActiveSourceUpdateId(null);
@@ -1038,24 +1039,7 @@ public class SourceUpdateService {
         cleanupDiscardedCreates(items);
 
         // 1. Cập nhật con trỏ source và revision active của project
-        if (Boolean.TRUE.equals(project.getStorageEncrypted()) && storageEncryptionService != null) {
-            Path candDir = Path.of(candidate.getStoragePath());
-            if (!Boolean.TRUE.equals(candidate.getStorageEncrypted())) {
-                try {
-                    javax.crypto.SecretKey dek = storageEncryptionService.unwrapDek(project.getEncryptedDek());
-                    Path stagingEnc = candDir.resolveSibling(candDir.getFileName().toString() + ".staging-enc");
-                    storageEncryptionService.encryptDirectory(candDir, stagingEnc, dek, projectId);
-                    Path backup = candDir.resolveSibling(candDir.getFileName().toString() + ".bak");
-                    Files.move(candDir, backup, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                    Files.move(stagingEnc, candDir, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                    storageService.delete(backup);
-                    candidate.setStorageEncrypted(true);
-                    sourceRevisionRepository.save(candidate);
-                } catch (Exception e) {
-                    throw new StorageException("Không thể mã hóa revision mới khi cập nhật source", e);
-                }
-            }
-        }
+        encryptCandidateIfNeeded(project, candidate);
         project.setStoragePath(candidate.getStoragePath());
         project.setActiveSourceRevisionId(candidate.getId());
         project.setActiveSourceUpdateId(null);
@@ -1388,6 +1372,78 @@ public class SourceUpdateService {
         log.info("Đã áp dụng thành công bản cập nhật {} cho project {}: {} classes, {} methods",
                 updateId, projectId, currentClasses.size(), totalMethods);
         return sourceUpdateMapper.toUpdateDto(update, items);
+    }
+
+    /** Mã hóa thư mục revision ứng viên tại chỗ; giữ backup plaintext đến khi commit để rollback không làm mất khả năng đọc. */
+    private void encryptCandidateIfNeeded(Project project, SourceRevision candidate) {
+        if (!Boolean.TRUE.equals(project.getStorageEncrypted()) || storageEncryptionService == null
+                || Boolean.TRUE.equals(candidate.getStorageEncrypted())) {
+            return;
+        }
+        Path candDir = Path.of(candidate.getStoragePath());
+        Path stagingEnc = candDir.resolveSibling(candDir.getFileName().toString() + ".staging-enc");
+        Path backup = candDir.resolveSibling(candDir.getFileName().toString() + ".bak");
+        boolean swapped = false;
+        try {
+            if (Files.exists(stagingEnc)) storageService.delete(stagingEnc);
+            if (Files.exists(backup)) storageService.delete(backup);
+            javax.crypto.SecretKey dek = storageEncryptionService.unwrapDek(project.getEncryptedDek());
+            storageEncryptionService.encryptDirectory(candDir, stagingEnc, dek, project.getId());
+            moveOrReplace(candDir, backup);
+            swapped = true;
+            moveOrReplace(stagingEnc, candDir);
+            candidate.setStorageEncrypted(true);
+            sourceRevisionRepository.save(candidate);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        storageService.delete(backup);
+                        if (Files.exists(backup)) {
+                            log.error("Không thể xóa thư mục backup plaintext {} sau khi mã hóa revision {}", backup, candidate.getId());
+                        }
+                    }
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (status == STATUS_ROLLED_BACK) {
+                            restoreDirectory(backup, candDir);
+                        }
+                    }
+                });
+            } else {
+                storageService.delete(backup);
+                if (Files.exists(backup)) {
+                    log.warn("Thư mục backup plaintext {} vẫn còn tồn tại sau khi mã hóa revision {}", backup, candidate.getId());
+                }
+            }
+        } catch (Exception e) {
+            if (Files.exists(stagingEnc)) storageService.delete(stagingEnc);
+            if (swapped) {
+                restoreDirectory(backup, candDir);
+            }
+            throw new StorageException("Không thể mã hóa revision mới khi cập nhật source", e);
+        }
+    }
+
+    private void moveOrReplace(Path source, Path target) throws java.io.IOException {
+        try {
+            Files.move(source, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(source, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private void restoreDirectory(Path backup, Path current) {
+        if (!Files.exists(backup)) {
+            return;
+        }
+        try {
+            storageService.delete(current);
+            moveOrReplace(backup, current);
+        } catch (Exception ex) {
+            log.error("Không khôi phục được bản sao lưu {} về {}: {}", backup, current, ex.getMessage());
+        }
     }
 
     /** Xác minh các test giữ lại sau khi giao dịch apply đã commit. */
