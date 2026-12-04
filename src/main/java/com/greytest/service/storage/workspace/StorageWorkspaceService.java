@@ -109,7 +109,7 @@ public class StorageWorkspaceService {
                     set.remove(path);
                     return set.isEmpty() ? null : set;
                 });
-                deleteTree(path);
+                deleteAfterSnapshotSession(path);
                 log.debug("Đã giải phóng và xóa sạch ephemeral workspace cho project {}", project.getId());
             });
         } catch (IOException e) {
@@ -162,7 +162,7 @@ public class StorageWorkspaceService {
                     set.remove(path);
                     return set.isEmpty() ? null : set;
                 });
-                deleteTree(path);
+                deleteAfterSnapshotSession(path);
             });
         } catch (IOException e) {
             throw new StorageException("Không tạo được ephemeral workspace cho thư mục " + sourceDir, e);
@@ -263,6 +263,11 @@ public class StorageWorkspaceService {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    /** Xóa (ghi đè 0 byte) giữa SourceSnapshotSession bị watcher hiểu nhầm là source bị sửa; hoãn đến khi session đóng. */
+    private void deleteAfterSnapshotSession(Path dir) {
+        if (!com.greytest.service.generation.SourceSnapshotSession.deferUntilClose(() -> deleteTree(dir))) deleteTree(dir);
     }
 
     private void deleteTree(Path dir) {

@@ -10,6 +10,7 @@ import com.greytest.service.agent.LlmResponseException;
 import com.greytest.service.agent.PersistentSourceAnalysisService;
 
 /** Giữ index của snapshot đã xác minh trong một run; hủy run nếu source hoặc classpath bị sửa. */
+@lombok.extern.slf4j.Slf4j
 public final class SourceSnapshotSession implements AutoCloseable {
     private static final String KEY = SourceSnapshotSession.class.getName();
     private final Map<Path, Object> indexes = new HashMap<>();
@@ -19,10 +20,12 @@ public final class SourceSnapshotSession implements AutoCloseable {
     private final Map<WatchKey, Set<Path>> registrations = new LinkedHashMap<>();
     private final Map<Path, WatchKey> directories = new HashMap<>();
     private final List<Runnable> finalChecks = new ArrayList<>();
+    private final List<Runnable> deferredCleanups = new ArrayList<>();
     private final String classpathConfiguration = System.getProperty("greytest.analysis.classpath-file", "").trim();
     private final WatchService watcher;
     private boolean invalid;
     private boolean monitoring = true;
+    private boolean closed;
 
     private SourceSnapshotSession() throws IOException { watcher = FileSystems.getDefault().newWatchService(); }
 
@@ -128,6 +131,20 @@ public final class SourceSnapshotSession implements AutoCloseable {
             try { session.registerTree(root); }
             catch (IOException | UnsupportedOperationException | ProviderMismatchException unavailable) { session.disableReuse(); }
         }
+    }
+
+    /**
+     * Workspace giải mã bị xóa (ghi đè 0 byte rồi delete) giữa session sẽ bị watcher hiểu nhầm là source bị sửa,
+     * nên hoãn việc xóa đến sau khi session xác minh xong và đóng watcher.
+     */
+    public static boolean deferUntilClose(Runnable cleanup) {
+        var session = current();
+        if (session == null) return false;
+        synchronized (session) {
+            if (session.closed) return false;
+            session.deferredCleanups.add(cleanup);
+        }
+        return true;
     }
 
     static void verifyAtEnd(Runnable check) {
@@ -239,7 +256,15 @@ public final class SourceSnapshotSession implements AutoCloseable {
         long started = System.nanoTime();
         try { watcher.close(); }
         catch (IOException error) { throw new IllegalStateException("Cannot close source snapshot monitor", error); }
-        finally { GenerationJobContext.recordDuration("snapshot.close", System.nanoTime() - started); }
+        finally {
+            List<Runnable> cleanups;
+            synchronized (this) { closed = true; cleanups = new ArrayList<>(deferredCleanups); deferredCleanups.clear(); }
+            for (Runnable cleanup : cleanups) {
+                try { cleanup.run(); }
+                catch (RuntimeException failure) { log.warn("Không dọn được workspace tạm sau snapshot session", failure); }
+            }
+            GenerationJobContext.recordDuration("snapshot.close", System.nanoTime() - started);
+        }
     }
 
     public static final class SnapshotChangedException extends LlmResponseException {

@@ -164,6 +164,48 @@ class SourceSnapshotSessionTest {
         }
     }
 
+    @Test void closingDecryptedWorkspaceInsideSessionDefersCleanupUntilSessionEnds() throws Exception {
+        Path plain = root.resolve("plain");
+        Files.createDirectories(plain.resolve("src/main/java/example"));
+        Files.writeString(plain.resolve("src/main/java/example/Subject.java"), "package example; class Subject {}");
+        Files.createDirectories(plain.resolve("src/test/java/example"));
+        Files.writeString(plain.resolve("src/test/java/example/SubjectTest.java"), "class SubjectTest {}");
+        var keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+        keyGen.init(256);
+        var props = new com.greytest.config.StorageEncryptionProperties();
+        props.setEncryptionEnabled(true);
+        props.setKek(java.util.Base64.getEncoder().encodeToString(keyGen.generateKey().getEncoded()));
+        props.setKekVersion("v1");
+        var encryption = new com.greytest.service.storage.encryption.StorageEncryptionService(props);
+        encryption.validateConfiguration();
+        var dek = encryption.generateDek();
+        Path encrypted = root.resolve("encrypted");
+        encryption.encryptDirectory(plain, encrypted, dek, 15L);
+        var project = new com.greytest.entity.Project();
+        project.setId(15L);
+        project.setStoragePath(encrypted.toString());
+        project.setStorageEncrypted(true);
+        project.setEncryptedDek(encryption.wrapDek(dek));
+        var projects = org.mockito.Mockito.mock(com.greytest.repository.ProjectRepository.class);
+        org.mockito.Mockito.when(projects.findById(15L)).thenReturn(java.util.Optional.of(project));
+        var workspaces = new com.greytest.service.storage.workspace.StorageWorkspaceService(
+                root.resolve("storage").toString(), encryption, projects);
+
+        var opened = new java.util.concurrent.atomic.AtomicReference<Path>();
+        SourceSnapshotSession.withSession(() -> {
+            try (var ws = workspaces.acquireWorkspace(project)) {
+                opened.set(ws.getPath());
+                SourceDependencyIndex.load(ws.getPath());
+            }
+            // Workspace đã đóng: không còn là source active nhưng chưa bị xóa khi session còn giám sát.
+            assertThat(workspaces.getActiveSourcePath(15L)).isNull();
+            assertThat(opened.get()).exists();
+            SourceSnapshotSession.verifyStage();
+            return null;
+        });
+        assertThat(opened.get()).doesNotExist();
+    }
+
     private Path write(String relative, String source) throws Exception {
         Path file = root.resolve(relative); Files.createDirectories(file.getParent()); Files.writeString(file, source); return file;
     }
