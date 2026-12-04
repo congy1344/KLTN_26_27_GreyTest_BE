@@ -821,6 +821,10 @@ class UnitTestServiceTest {
         // Trước đây lỗi này ném ra ngoài và cả lượt sinh báo thất bại giữa chừng.
         service.generate(1L);
 
+        verify(generationProgress).failStep(1L, com.greytest.dto.GenerationProgressStage.UNIT_TEST, 0, "Batch AI đã hết ngân sách gọi AI.");
+        verify(generationProgress, never()).advanceStep(org.mockito.ArgumentMatchers.eq(1L),
+                org.mockito.ArgumentMatchers.eq(com.greytest.dto.GenerationProgressStage.UNIT_TEST),
+                org.mockito.ArgumentMatchers.eq(0), org.mockito.ArgumentMatchers.any());
         verify(generationProgress).partialAfterCommit(org.mockito.ArgumentMatchers.eq(1L), org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.contains("Còn 2 Test Case chưa sinh được"));
         verify(generationProgress, never()).fail(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());

@@ -41,6 +41,12 @@ public class UnitTestService {
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.greytest.service.generation.UnitTestExportProvenanceService exportProvenance;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private com.greytest.service.storage.workspace.StorageWorkspaceService storageWorkspaceService;
+
+    public void setStorageWorkspaceService(com.greytest.service.storage.workspace.StorageWorkspaceService storageWorkspaceService) {
+        this.storageWorkspaceService = storageWorkspaceService;
+    }
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.greytest.repository.BusinessRuleRepository rules;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.greytest.repository.JavaMethodRepository methods;
@@ -86,7 +92,7 @@ public class UnitTestService {
     public List<UnitTestDto> generate(Long projectId){return generate(projectId,(ServiceScopeResolver.ServiceScope)null,false);}
     public List<UnitTestDto> generate(Long projectId,String servicePath){return generate(projectId, (servicePath == null || scopeResolver == null) ? null : scopeResolver.resolve(projectId, servicePath), false);}
     public List<UnitTestDto> generate(Long projectId,String servicePath,boolean resume){return generate(projectId, (servicePath == null || scopeResolver == null) ? null : scopeResolver.resolve(projectId, servicePath), resume);}
-    private List<UnitTestDto> generate(Long projectId,ServiceScopeResolver.ServiceScope scope,boolean resume){return generate(projectId,scope,resume,autoResumeRounds);}
+    private List<UnitTestDto> generate(Long projectId,ServiceScopeResolver.ServiceScope scope,boolean resume){return withSourceWorkspace(projectId, () -> generate(projectId,scope,resume,autoResumeRounds));}
     private List<UnitTestDto> generate(Long projectId,ServiceScopeResolver.ServiceScope scope,boolean resume,int resumeRoundsLeft){
         Project project=ensure(projectId);
         if(scope==null)ensureCanGenerate(project);
@@ -279,6 +285,10 @@ public class UnitTestService {
     }
 
     public List<UnitTestDto> generateSupplemental(Long projectId,List<Long> caseIds){
+        return withSourceWorkspace(projectId, () -> generateSupplementalWithWorkspace(projectId, caseIds));
+    }
+
+    private List<UnitTestDto> generateSupplementalWithWorkspace(Long projectId,List<Long> caseIds){
         Project p=ensure(projectId);
         ensureCanGenerate(p);
         var targetIds=new java.util.HashSet<>(caseIds);
@@ -320,6 +330,9 @@ public class UnitTestService {
      * Chỉ thay bản cũ khi bản sửa qua được các kiểm tra như lúc sinh. Trả về bản cũ của các test đã thay để có thể khôi phục.
      */
     public List<UnitTest> repairFailing(Long projectId,List<TestFailure> failures){
+        return withSourceWorkspace(projectId, () -> repairFailingWithWorkspace(projectId, failures));
+    }
+    private List<UnitTest> repairFailingWithWorkspace(Long projectId,List<TestFailure> failures){
         ensureCanGenerate(ensure(projectId));
         Map<String,UnitTest> generatedByMethod=new LinkedHashMap<>();
         for(TestCase testCase:approvedCases(projectId)){
@@ -550,6 +563,7 @@ public class UnitTestService {
             Set<Long> ids=batch.stream().map(TestCase::getId).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
             batches.add(ids);
         }
+        Set<Integer> failedBatchIndexes=java.util.concurrent.ConcurrentHashMap.newKeySet();
         List<List<GeneratedUnitTestDto>> generatedBatches=LlmBatchExecutor.mapOrSequential(
                 batchExecutor,
                 batches,
@@ -570,6 +584,7 @@ public class UnitTestService {
                 // để lượt tự tiếp tục sinh xử lý. Hết quota, bị hủy hoặc lỗi khác vẫn dừng như cũ.
                 if (!isolateBatchFailures || !(exception instanceof LlmResponseException failure) || isUsageQuotaExceeded(exception)
                         || Thread.currentThread().isInterrupted()) throw exception;
+                failedBatchIndexes.add(batchIdx);
                 ids.forEach(id -> {
                     if (blockedCases.containsKey(id)) return;
                     String code = cases.findById(id).map(TestCase::getCaseCode).orElse(null);
@@ -582,6 +597,9 @@ public class UnitTestService {
             }
         },
         (completedBatch,valid)-> {
+            int batchIdx = completedBatch <= batchIndexes.size() ? batchIndexes.get(completedBatch - 1) : -1;
+            // Giữ nguyên trạng thái FAILED và errorMessage cho batch đã lỗi để UI không hiển thị nhầm là Hoàn thành.
+            if (batchIdx >= 0 && failedBatchIndexes.contains(batchIdx)) return;
             // Lưu ngay batch này vào CSDL để không mất dữ liệu nếu bị ngắt quãng giữa chừng
             try {
                 transactions.execute(status -> {
@@ -593,7 +611,6 @@ public class UnitTestService {
                 generationProgress.failStep(projectId, GenerationProgressStage.UNIT_TEST, index, exception.getMessage());
                 throw exception;
             }
-            int batchIdx = completedBatch <= batchIndexes.size() ? batchIndexes.get(completedBatch - 1) : -1;
             String summary = completedBatch <= batchCaseLists.size() ? formatTestCaseBatchSummary(batchCaseLists.get(completedBatch - 1)) : "";
             if (batchIdx >= 0) {
                 generationProgress.advanceStep(projectId, GenerationProgressStage.UNIT_TEST, batchIdx,
@@ -1387,16 +1404,22 @@ public class UnitTestService {
 
     private List<UnitTest> validatedForListing(Long projectId,List<TestCase> approved,List<UnitTest> tests){
         if(exportProvenance==null) return tests;
-        String fingerprint=exportFingerprint(projectId,approved,tests);
-        String key=exportKey(projectId,approved);
-        var cached=validatedExports.get(key);
-        if(fingerprint!=null&&cached!=null&&fingerprint.equals(cached.fingerprint())) return cached.tests();
-        var prepared=exportProvenance.prepare(projectId,tests,exportSourceRoot(projectId));
-        if(fingerprint!=null) validatedExports.put(key,new ValidatedExport(fingerprint,prepared));
-        return prepared;
+        return withSourceWorkspace(projectId, () -> {
+            String fingerprint=exportFingerprint(projectId,approved,tests);
+            String key=exportKey(projectId,approved);
+            var cached=validatedExports.get(key);
+            if(fingerprint!=null&&cached!=null&&fingerprint.equals(cached.fingerprint())) return cached.tests();
+            var prepared=exportProvenance.prepare(projectId,tests,exportSourceRoot(projectId));
+            if(fingerprint!=null) validatedExports.put(key,new ValidatedExport(fingerprint,prepared));
+            return prepared;
+        });
     }
 
     private ExportArchive buildArchive(Long projectId,List<TestCase> approved){
+        return withSourceWorkspace(projectId, () -> buildArchiveWithWorkspace(projectId, approved));
+    }
+
+    private ExportArchive buildArchiveWithWorkspace(Long projectId,List<TestCase> approved){
         var codeByCaseId=approved.stream().collect(java.util.stream.Collectors.toMap(TestCase::getId,TestCase::getCaseCode));
         var stored=approved.stream().map(c->units.findByTestCaseId(c.getId())).filter(java.util.Objects::nonNull).toList();
         String fingerprint=exportFingerprint(projectId,approved,stored);
@@ -1506,8 +1529,22 @@ public class UnitTestService {
         }
     }
 
+    private <T> T withSourceWorkspace(Long projectId, java.util.function.Supplier<T> action) {
+        if (storageWorkspaceService == null || projectId == null) {
+            return action.get();
+        }
+        return storageWorkspaceService.withSourcePath(projectId, ignored -> action.get());
+    }
+
     private java.nio.file.Path exportSourceRoot(Long projectId) {
-        String path = ensure(projectId).getStoragePath();
+        if (storageWorkspaceService != null && projectId != null) {
+            return storageWorkspaceService.getActiveSourcePath(projectId);
+        }
+        Project project = ensure(projectId);
+        if (Boolean.TRUE.equals(project.getStorageEncrypted())) {
+            return null;
+        }
+        String path = project.getStoragePath();
         return path == null || path.isBlank() ? null : java.nio.file.Path.of(path);
     }
 

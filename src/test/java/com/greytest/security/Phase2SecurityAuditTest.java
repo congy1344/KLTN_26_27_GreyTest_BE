@@ -301,4 +301,81 @@ class Phase2SecurityAuditTest {
         assertThat(project.getDekKeyVersion()).isEqualTo("v2");
         assertThat(project.getEncryptedDek()).isEqualTo(reWrappedDek);
     }
+
+    @Test
+    @DisplayName("9. Concurrent withSourcePath: Tái sử dụng trong cùng job scope nhưng cô lập hoàn toàn giữa các request song song")
+    void concurrentWithSourcePathIsolatesIndependentRequestsAndSharesWithinJobScope() throws Exception {
+        Long projectId = 777L;
+        Path projDir = projectsDir.resolve("proj-777");
+        Files.createDirectories(projDir.resolve("src"));
+        Files.writeString(projDir.resolve("src/Service.java"), "package demo; class Service {}", StandardCharsets.UTF_8);
+
+        Path encDir = projectsDir.resolve("proj-777-enc");
+        encryptionService.encryptDirectory(projDir, encDir, dek, projectId);
+
+        Project project = new Project();
+        project.setId(projectId);
+        project.setStoragePath(encDir.toString());
+        project.setStorageEncrypted(true);
+        project.setEncryptedDek(encryptionService.wrapDek(dek));
+        when(projectRepository.findById(projectId)).thenReturn(Optional.of(project));
+
+        assertThat(workspaceService.getActiveSourcePath(projectId)).isNull();
+
+        var enteredA = new java.util.concurrent.CountDownLatch(1);
+        var enteredB = new java.util.concurrent.CountDownLatch(1);
+        var releaseA = new java.util.concurrent.CountDownLatch(1);
+        var closedA = new java.util.concurrent.CountDownLatch(1);
+        var pathHolderA = new java.util.concurrent.atomic.AtomicReference<Path>();
+
+        var futureA = java.util.concurrent.CompletableFuture.runAsync(() -> {
+            workspaceService.withSourcePath(projectId, pathA -> {
+                pathHolderA.set(pathA);
+                // Nested withSourcePath và child worker (GenerationJobContext.wrap) dùng chung cùng pathA
+                Path nested = workspaceService.withSourcePath(projectId, p -> p);
+                Path child = java.util.concurrent.CompletableFuture.supplyAsync(
+                        com.greytest.service.GenerationJobContext.wrap(() -> workspaceService.getActiveSourcePath(projectId))).join();
+                assertThat(nested).isEqualTo(pathA);
+                assertThat(child).isEqualTo(pathA);
+                enteredA.countDown();
+                try {
+                    releaseA.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return null;
+            });
+            closedA.countDown();
+        });
+
+        var futureB = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try {
+                enteredA.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return workspaceService.withSourcePath(projectId, pathB -> {
+                enteredB.countDown();
+                assertThat(pathB).isNotEqualTo(pathHolderA.get());
+                try {
+                    closedA.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                // Request A đã đóng & zero-shred thư mục của A, nhưng Request B vẫn đọc nguyên vẹn plaintext
+                assertThat(Files.exists(pathHolderA.get())).isFalse();
+                try {
+                    return Files.readString(pathB.resolve("src/Service.java"), StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        });
+
+        enteredB.await();
+        releaseA.countDown();
+        futureA.join();
+        assertThat(futureB.join()).isEqualTo("package demo; class Service {}");
+        assertThat(workspaceService.getActiveSourcePath(projectId)).isNull();
+    }
 }

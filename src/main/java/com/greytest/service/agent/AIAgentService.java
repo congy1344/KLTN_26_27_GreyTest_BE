@@ -72,6 +72,12 @@ public class AIAgentService {
     private com.greytest.repository.BusinessRuleRepository generationRules;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.fasterxml.jackson.databind.ObjectMapper generationJson;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.greytest.service.storage.workspace.StorageWorkspaceService storageWorkspaceService;
+
+    public void setStorageWorkspaceService(com.greytest.service.storage.workspace.StorageWorkspaceService storageWorkspaceService) {
+        this.storageWorkspaceService = storageWorkspaceService;
+    }
 
     public Object snapshotContext(com.greytest.dto.GenerationProgressStage stage,Long projectId,Set<Long> ids,java.nio.file.Path source) {
         return switch(stage) {
@@ -164,11 +170,14 @@ public class AIAgentService {
     /** Kiểm tra lại UT đã lưu theo context/source hiện tại, không gọi LLM hoặc sửa entity. */
     public void validateExistingUnitTest(Long projectId, com.greytest.entity.UnitTest test, java.nio.file.Path source) {
         if (test == null || test.getTestCaseId() == null) throw new LlmResponseException("Stored Unit Test has no case identity");
-        var context = contextBuilder.buildUnitTestContext(projectId, Set.of(test.getTestCaseId()));
-        validateSourcePrerequisites(context);
-        var response = new UnitTestResponseDto(List.of(new GeneratedUnitTestDto(test.getTestCaseId(),
-                test.getTestClassName(), test.getTestMethodName(), test.getPackageName(), test.getGenerationType(), test.getSourceCode())));
-        validateSnapshotOutput(com.greytest.dto.GenerationProgressStage.UNIT_TEST, projectId, context, response, source);
+        withProjectWorkspace(projectId, source, () -> {
+            var context = contextBuilder.buildUnitTestContext(projectId, Set.of(test.getTestCaseId()));
+            validateSourcePrerequisites(context);
+            var response = new UnitTestResponseDto(List.of(new GeneratedUnitTestDto(test.getTestCaseId(),
+                    test.getTestClassName(), test.getTestMethodName(), test.getPackageName(), test.getGenerationType(), test.getSourceCode())));
+            validateSnapshotOutput(com.greytest.dto.GenerationProgressStage.UNIT_TEST, projectId, context, response, source);
+            return null;
+        });
     }
 
     public BusinessRuleResponseDto generateSnapshotBusinessRules(Long projectId,Set<Long> ids,java.nio.file.Path source) {
@@ -251,51 +260,59 @@ public class AIAgentService {
     }
 
     public BusinessRuleResponseDto generateBusinessRules(Long projectId) {
-        return call(projectId, "business-rule", contextBuilder.buildBusinessRuleGenerationContext(projectId),
-                BusinessRuleResponseDto.class);
+        return withProjectWorkspace(projectId, null, () -> call(projectId, "business-rule",
+                contextBuilder.buildBusinessRuleGenerationContext(projectId), BusinessRuleResponseDto.class));
     }
 
     public BusinessRuleResponseDto generateBusinessRules(Long projectId, Set<Long> methodIds) {
-        return call(projectId, "business-rule", contextBuilder.buildBusinessRuleGenerationContext(projectId, methodIds),
-                BusinessRuleResponseDto.class);
+        return withProjectWorkspace(projectId, null, () -> call(projectId, "business-rule",
+                contextBuilder.buildBusinessRuleGenerationContext(projectId, methodIds), BusinessRuleResponseDto.class));
     }
 
     public BusinessRuleResponseDto generateBusinessRules(Long projectId, Set<Long> methodIds, String correction) {
-        return call("business-rule", projectId, contextBuilder.buildBusinessRuleGenerationContext(projectId, methodIds),
-                BusinessRuleResponseDto.class, correction);
+        return withProjectWorkspace(projectId, null, () -> call("business-rule", projectId,
+                contextBuilder.buildBusinessRuleGenerationContext(projectId, methodIds), BusinessRuleResponseDto.class, correction));
     }
 
     public BusinessRuleReviewResponseDto reviewBusinessRules(Long projectId) {
-        return call(projectId, "business-rule-review", contextBuilder.buildBusinessRuleReviewContext(projectId),
-                BusinessRuleReviewResponseDto.class);
+        return withProjectWorkspace(projectId, null, () -> call(projectId, "business-rule-review",
+                contextBuilder.buildBusinessRuleReviewContext(projectId), BusinessRuleReviewResponseDto.class));
     }
 
     public BusinessRuleReviewResponseDto reviewBusinessRules(Long projectId, Set<Long> ruleIds) {
-        return call(projectId, "business-rule-review", contextBuilder.buildBusinessRuleReviewContext(projectId, ruleIds),
-                BusinessRuleReviewResponseDto.class);
+        return withProjectWorkspace(projectId, null, () -> call(projectId, "business-rule-review",
+                contextBuilder.buildBusinessRuleReviewContext(projectId, ruleIds), BusinessRuleReviewResponseDto.class));
     }
 
     public TestPlanResponseDto generateTestPlan(Long projectId) {
-        return call(projectId, "test-plan", contextBuilder.buildTestPlanContext(projectId), TestPlanResponseDto.class);
+        return withProjectWorkspace(projectId, null, () ->
+                call(projectId, "test-plan", contextBuilder.buildTestPlanContext(projectId), TestPlanResponseDto.class));
     }
 
     public TestPlanResponseDto generateTestPlan(Long projectId, Set<Long> ruleIds) {
-        return call(projectId, "test-plan", contextBuilder.buildTestPlanContext(projectId, ruleIds), TestPlanResponseDto.class);
+        return withProjectWorkspace(projectId, null, () ->
+                call(projectId, "test-plan", contextBuilder.buildTestPlanContext(projectId, ruleIds), TestPlanResponseDto.class));
     }
 
     public TestPlanResponseDto generateTestPlan(Long projectId, Set<Long> ruleIds, String correction) {
-        return call("test-plan", projectId, contextBuilder.buildTestPlanContext(projectId, ruleIds),
-                TestPlanResponseDto.class, correction);
+        return withProjectWorkspace(projectId, null, () -> call("test-plan", projectId,
+                contextBuilder.buildTestPlanContext(projectId, ruleIds), TestPlanResponseDto.class, correction));
     }
 
     /** Kiểm tra oracle đã duyệt trước khi service thay thế dữ liệu cũ; không gọi LLM. */
     public void validateTestCasePrerequisites(Long projectId, Set<Long> planIds) {
-        validateSourcePrerequisites(contextBuilder.buildTestCaseContext(projectId, planIds));
+        withProjectWorkspace(projectId, null, () -> {
+            validateSourcePrerequisites(contextBuilder.buildTestCaseContext(projectId, planIds));
+            return null;
+        });
     }
 
     /** Kiểm tra đầy đủ BR/Plan/Case đã duyệt trước khi xóa Unit Test cũ. */
     public void validateUnitTestPrerequisites(Long projectId, Set<Long> caseIds) {
-        validateSourcePrerequisites(contextBuilder.buildUnitTestContext(projectId, caseIds));
+        withProjectWorkspace(projectId, null, () -> {
+            validateSourcePrerequisites(contextBuilder.buildUnitTestContext(projectId, caseIds));
+            return null;
+        });
     }
 
     private void validateSourcePrerequisites(Object context) {
@@ -304,11 +321,13 @@ public class AIAgentService {
     }
 
     public TestCaseResponseDto generateTestCases(Long projectId) {
-        return call(projectId, "test-case", contextBuilder.buildTestCaseContext(projectId), TestCaseResponseDto.class);
+        return withProjectWorkspace(projectId, null, () ->
+                call(projectId, "test-case", contextBuilder.buildTestCaseContext(projectId), TestCaseResponseDto.class));
     }
 
     public TestCaseResponseDto generateTestCases(Long projectId, Set<Long> planIds) {
-        return call(projectId, "test-case", contextBuilder.buildTestCaseContext(projectId, planIds), TestCaseResponseDto.class);
+        return withProjectWorkspace(projectId, null, () ->
+                call(projectId, "test-case", contextBuilder.buildTestCaseContext(projectId, planIds), TestCaseResponseDto.class));
     }
 
     public TestPlanResponseDto generateSnapshotTestPlan(Long projectId, Set<Long> ruleIds, java.nio.file.Path snapshot) {
@@ -322,24 +341,28 @@ public class AIAgentService {
     }
 
     public UnitTestResponseDto generateUnitTests(Long projectId) {
-        return call("unit-test", projectId, contextBuilder.buildUnitTestContext(projectId), UnitTestResponseDto.class, null);
+        return withProjectWorkspace(projectId, null, () ->
+                call("unit-test", projectId, contextBuilder.buildUnitTestContext(projectId), UnitTestResponseDto.class, null));
     }
 
     public TestCaseResponseDto generateCoverageRefinement(Long projectId, int round, List<CoverageGapDto> gaps) {
-        return call(projectId, "coverage-refinement",
+        return withProjectWorkspace(projectId, null, () -> call(projectId, "coverage-refinement",
                 contextBuilder.buildCoverageRefinementContext(projectId, round, gaps),
-                TestCaseResponseDto.class);
+                TestCaseResponseDto.class));
     }
 
     public UnitTestResponseDto generateUnitTests(Long projectId, Set<Long> caseIds) {
-        return call("unit-test", projectId, contextBuilder.buildUnitTestContext(projectId, caseIds), UnitTestResponseDto.class, null);
+        return withProjectWorkspace(projectId, null, () ->
+                call("unit-test", projectId, contextBuilder.buildUnitTestContext(projectId, caseIds), UnitTestResponseDto.class, null));
     }
 
     /** Lượt phục hồi: gửi kèm lỗi và output lần trước để AI sửa đúng chỗ thay vì viết lại từ đầu. */
     public UnitTestResponseDto repairUnitTests(Long projectId, Set<Long> caseIds, String previousFailure) {
-        var context = contextBuilder.buildUnitTestContext(projectId, caseIds);
-        return call("unit-test", projectId, context, UnitTestResponseDto.class,
-                withProductionFrames(context, contextBuilder.activeSourceRoot(projectId), previousFailure));
+        return withProjectWorkspace(projectId, null, () -> {
+            var context = contextBuilder.buildUnitTestContext(projectId, caseIds);
+            return call("unit-test", projectId, context, UnitTestResponseDto.class,
+                    withProductionFrames(context, contextBuilder.activeSourceRoot(projectId), previousFailure));
+        });
     }
 
     static String withProductionFrames(UnitTestContextDto context, java.nio.file.Path sourceRoot, String failure) {
@@ -393,9 +416,9 @@ public class AIAgentService {
 
     public UnitTestResponseDto generateUnitTests(
             Long projectId, Set<Long> caseIds, List<MethodDiffItem> changedMethods) {
-        return call("unit-test", projectId,
+        return withProjectWorkspace(projectId, null, () -> call("unit-test", projectId,
                 contextBuilder.buildUnitTestContext(projectId, caseIds, changedMethods),
-                UnitTestResponseDto.class, null);
+                UnitTestResponseDto.class, null));
     }
 
     private <T> T call(Long projectId, String promptName, Object context, Class<T> responseType) {
@@ -415,6 +438,12 @@ public class AIAgentService {
     }
 
     private <T> T call(String promptName, Long projectId, Object context, Class<T> responseType, String correction,
+            java.nio.file.Path snapshot) {
+        return withProjectWorkspace(projectId, snapshot,
+                () -> callWithWorkspace(promptName, projectId, context, responseType, correction, snapshot));
+    }
+
+    private <T> T callWithWorkspace(String promptName, Long projectId, Object context, Class<T> responseType, String correction,
             java.nio.file.Path snapshot) {
         validateSourcePrerequisites(context);
         if ("unit-test".equals(promptName) && context instanceof UnitTestContextDto unitTestContext) {
@@ -443,11 +472,7 @@ public class AIAgentService {
         String prompt = composePrompt(promptName, rendered, stableGuidance, context, correction);
         contextLogService.write(promptName, context, prompt);
 
-        java.nio.file.Path fingerprintSource=snapshot;
-        if(fingerprintSource==null && projectRepository!=null && projectId!=null) {
-            fingerprintSource=projectRepository.findById(projectId).map(p->p.getStoragePath())
-                    .filter(p->p!=null && !p.isBlank()).map(java.nio.file.Path::of).orElse(null);
-        }
+        java.nio.file.Path fingerprintSource = resolveProjectSourceRoot(projectId, snapshot);
         var fingerprint=fingerprints==null ? null : fingerprints.fingerprint(promptName,context,fingerprintSource);
         boolean durable=persistentCache!=null && projectId!=null && fingerprint!=null && fingerprint.reusable() && (correction==null || correction.isBlank());
         if (durable || (fingerprints==null && responseCache != null)) {
@@ -883,14 +908,31 @@ public class AIAgentService {
         return new PartialUnitTestFailure(UNIT_TEST_SEMANTIC_ERROR + problems, valid, invalid, failing);
     }
 
+    private <T> T withProjectWorkspace(Long projectId, java.nio.file.Path explicitSource, java.util.function.Supplier<T> action) {
+        if (explicitSource != null || projectId == null || storageWorkspaceService == null) {
+            return action.get();
+        }
+        return storageWorkspaceService.withSourcePath(projectId, ignored -> action.get());
+    }
+
+    private java.nio.file.Path resolveProjectSourceRoot(Long projectId, java.nio.file.Path snapshot) {
+        if (snapshot != null) return snapshot;
+        if (projectId == null) return null;
+        if (storageWorkspaceService != null) {
+            return storageWorkspaceService.getActiveSourcePath(projectId);
+        }
+        return projectRepository == null ? null : projectRepository.findById(projectId)
+                .filter(project -> !Boolean.TRUE.equals(project.getStorageEncrypted()))
+                .map(com.greytest.entity.Project::getStoragePath)
+                .filter(path -> path != null && !path.isBlank())
+                .map(java.nio.file.Path::of)
+                .orElse(null);
+    }
+
     private String generationSourceMetadata(String promptName, Long projectId, Object context,
             java.nio.file.Path snapshot) {
         if (!"unit-test".equals(promptName) || !(context instanceof UnitTestContextDto unitContext)) return "";
-        java.nio.file.Path root = snapshot;
-        if (root == null && projectRepository != null && projectId != null) {
-            root = projectRepository.findById(projectId).map(project -> project.getStoragePath())
-                    .filter(path -> path != null && !path.isBlank()).map(java.nio.file.Path::of).orElse(null);
-        }
+        java.nio.file.Path root = resolveProjectSourceRoot(projectId, snapshot);
         try {
             return GenerationSourceFingerprint.capture(root, unitContext.classes());
         } catch (IllegalArgumentException exception) {
@@ -965,9 +1007,7 @@ public class AIAgentService {
             throw unitTestFailure(validation.message().get(), unitTestContext, unitTestResponse, validation.byCase().keySet());
         }
         if (fingerprints != null) {
-            java.nio.file.Path source = snapshot;
-            if (source == null && projectRepository != null && projectId != null) source = projectRepository.findById(projectId)
-                    .map(p -> p.getStoragePath()).filter(p -> p != null && !p.isBlank()).map(java.nio.file.Path::of).orElse(null);
+            java.nio.file.Path source = resolveProjectSourceRoot(projectId, snapshot);
             var output = fingerprints.outputFingerprint(unitTestResponse, source, unitTestContext);
             if (!output.reusable()) {
                 List<String> outputErrors = extractLlmOutputProblems(output.provenance());

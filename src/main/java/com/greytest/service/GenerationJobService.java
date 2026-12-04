@@ -281,7 +281,18 @@ public class GenerationJobService {
                 activityService.record(actorUserId, action, projectId, java.util.Map.of());
             }
             try (var scope = GenerationJobContext.openScope(actorUserId)) {
-                return GenerationJobContext.withActor(actorUserId, mutation);
+                com.greytest.service.storage.workspace.StorageWorkspace ws = (storageWorkspaceService != null && projectRepository != null)
+                        ? projectRepository.findById(projectId).filter(p -> Boolean.TRUE.equals(p.getStorageEncrypted()))
+                            .map(storageWorkspaceService::acquireWorkspace).orElse(null)
+                        : null;
+                try {
+                    return GenerationJobContext.withProjectWorkspace(projectId, ws != null ? ws.getPath() : null,
+                            () -> GenerationJobContext.withActor(actorUserId, mutation));
+                } finally {
+                    if (ws != null) {
+                        ws.close();
+                    }
+                }
             }
         });
     }
@@ -314,10 +325,11 @@ public class GenerationJobService {
                         .map(storageWorkspaceService::acquireWorkspace).orElse(null)
                     : null;
             try {
-                GenerationJobContext.withValue(JOB_LOCK, lock, () -> {
-                    GenerationProgressService.withMeasurementOwner(projectId, stage, currentMeasurement, task);
-                    return null;
-                });
+                GenerationJobContext.withProjectWorkspace(projectId, ws != null ? ws.getPath() : null, () ->
+                        GenerationJobContext.withValue(JOB_LOCK, lock, () -> {
+                            GenerationProgressService.withMeasurementOwner(projectId, stage, currentMeasurement, task);
+                            return null;
+                        }));
             } finally {
                 if (ws != null) {
                     ws.close();

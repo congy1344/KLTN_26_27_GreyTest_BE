@@ -18,6 +18,7 @@ public final class GenerationJobContext {
     private static final ThreadLocal<Integer> LLM_CALLS_REMAINING = new ThreadLocal<>();
     private static final ThreadLocal<Long> SOURCE_UPDATE_ID = new ThreadLocal<>();
     private static final ThreadLocal<JobMetrics> METRICS = new ThreadLocal<>();
+    private static final ThreadLocal<Map<Long, java.nio.file.Path>> PROJECT_WORKSPACES = new ThreadLocal<>();
     private static final Object REPAIR_QUOTA_EXHAUSTED = new Object();
 
     public static void markRepairQuotaExhausted() {
@@ -87,6 +88,28 @@ public final class GenerationJobContext {
 
     public static void setSourceUpdateId(Long updateId) { SOURCE_UPDATE_ID.set(updateId); }
     public static Long sourceUpdateId() { return SOURCE_UPDATE_ID.get(); }
+
+    /** Giữ đường dẫn workspace đã giải mã theo scope của job/request hiện tại, tránh mượn nhầm workspace của request khác. */
+    public static <T> T withProjectWorkspace(Long projectId, java.nio.file.Path workspacePath, Supplier<T> task) {
+        if (projectId == null || workspacePath == null) return task.get();
+        Map<Long, java.nio.file.Path> previous = PROJECT_WORKSPACES.get();
+        Map<Long, java.nio.file.Path> updated = previous == null
+                ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(previous);
+        updated.put(projectId, workspacePath);
+        PROJECT_WORKSPACES.set(updated);
+        try {
+            return task.get();
+        } finally {
+            if (previous == null) PROJECT_WORKSPACES.remove();
+            else PROJECT_WORKSPACES.set(previous);
+        }
+    }
+
+    public static java.nio.file.Path projectWorkspace(Long projectId) {
+        if (projectId == null) return null;
+        Map<Long, java.nio.file.Path> current = PROJECT_WORKSPACES.get();
+        return current == null ? null : current.get(projectId);
+    }
 
     public static void increment(String name) { addMetric(name, 1L); }
     public static void count(String name, long value) { addMetric(name, value); }
@@ -200,6 +223,7 @@ public final class GenerationJobContext {
         private final Integer budget = LLM_CALLS_REMAINING.get();
         private final Long updateId = SOURCE_UPDATE_ID.get();
         private final JobMetrics metrics = METRICS.get();
+        private final Map<Long, java.nio.file.Path> workspaces = PROJECT_WORKSPACES.get();
         private boolean closed;
 
         @Override public void close() {
@@ -212,6 +236,8 @@ public final class GenerationJobContext {
             if (budget != null) LLM_CALLS_REMAINING.set(budget);
             if (updateId != null) SOURCE_UPDATE_ID.set(updateId);
             if (metrics != null) METRICS.set(metrics);
+            if (workspaces != null) PROJECT_WORKSPACES.set(workspaces);
+            else PROJECT_WORKSPACES.remove();
         }
     }
 
@@ -292,6 +318,7 @@ public final class GenerationJobContext {
         LLM_CALLS_REMAINING.remove();
         SOURCE_UPDATE_ID.remove();
         METRICS.remove();
+        PROJECT_WORKSPACES.remove();
     }
 
     /**
@@ -303,11 +330,14 @@ public final class GenerationJobContext {
         Map<Object, Object> inputs = JOB_INPUTS.get();
         JobMetrics metrics = METRICS.get();
         Long updateId = SOURCE_UPDATE_ID.get();
+        Map<Long, java.nio.file.Path> workspaces = PROJECT_WORKSPACES.get();
         return () -> {
             Scope previous = new Scope();
             bind(actorUserId, logConsumer, inputs);
             METRICS.set(metrics);
             SOURCE_UPDATE_ID.set(updateId);
+            if (workspaces != null) PROJECT_WORKSPACES.set(workspaces);
+            else PROJECT_WORKSPACES.remove();
             try {
                 return task.get();
             } finally {

@@ -357,10 +357,10 @@ public class SourceUpdateService {
         List<MethodDiffItem> diffItems;
         if (storageWorkspaceService != null && (baseEncrypted || candEncrypted)) {
             try (com.greytest.service.storage.workspace.StorageWorkspace baseWs = basePath != null
-                    ? storageWorkspaceService.acquireDirectoryWorkspace(project, basePath, baseEncrypted)
+                    ? storageWorkspaceService.acquireDirectoryWorkspace(project, basePath, baseEncrypted, false)
                     : null;
                     com.greytest.service.storage.workspace.StorageWorkspace candWs = storageWorkspaceService
-                            .acquireDirectoryWorkspace(project, candPath, candEncrypted)) {
+                            .acquireDirectoryWorkspace(project, candPath, candEncrypted, false)) {
                 Path effectiveBasePath = baseWs != null ? baseWs.getPath() : null;
                 Path effectiveCandPath = candWs.getPath();
                 diffItems = sourceDiffService.compareSnapshots(effectiveBasePath, effectiveCandPath);

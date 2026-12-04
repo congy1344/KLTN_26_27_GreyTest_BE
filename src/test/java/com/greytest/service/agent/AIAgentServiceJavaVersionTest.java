@@ -100,6 +100,62 @@ class AIAgentServiceJavaVersionTest {
                         "never import org.junit.jupiter", "try/fail/catch");
     }
 
+    @Test
+    void encryptedProjectUnitTestGenerationUsesDecryptedWorkspaceInsteadOfCiphertext(@TempDir Path root) throws Exception {
+        Path plainDir = java.nio.file.Files.createDirectories(root.resolve("plain"));
+        java.nio.file.Files.writeString(plainDir.resolve("pom.xml"), """
+                <project><properties><java.version>17</java.version></properties><dependencies>
+                <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId></dependency></dependencies></project>
+                """);
+        Path plainSource = plainDir.resolve("src/main/java/demo/GeneratedService.java");
+        java.nio.file.Files.createDirectories(plainSource.getParent());
+        java.nio.file.Files.writeString(plainSource, context().classes().get(0).sourceCode());
+
+        var keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+        keyGen.init(256);
+        String kekBase64 = java.util.Base64.getEncoder().encodeToString(keyGen.generateKey().getEncoded());
+        var encProps = new com.greytest.config.StorageEncryptionProperties();
+        encProps.setEncryptionEnabled(true);
+        encProps.setKek(kekBase64);
+        encProps.setKekVersion("v1");
+        var encService = new com.greytest.service.storage.encryption.StorageEncryptionService(encProps);
+        encService.validateConfiguration();
+
+        var dek = encService.generateDek();
+        Path encryptedDir = root.resolve("encrypted-project");
+        encService.encryptDirectory(plainDir, encryptedDir, dek, 1L);
+
+        var project = new com.greytest.entity.Project();
+        project.setId(1L);
+        project.setStoragePath(encryptedDir.toString());
+        project.setStorageEncrypted(true);
+        project.setEncryptedDek(encService.wrapDek(dek));
+
+        var projects = mock(com.greytest.repository.ProjectRepository.class);
+        when(projects.findById(1L)).thenReturn(Optional.of(project));
+        var workspaces = new com.greytest.service.storage.workspace.StorageWorkspaceService(
+                root.resolve("storage").toString(), encService, projects);
+        assertThat(workspaces.getActiveSourcePath(1L)).isNull();
+
+        GenerationContextBuilder contexts = mock(GenerationContextBuilder.class);
+        when(contexts.buildUnitTestContext(1L, java.util.Set.of(1L))).thenReturn(context());
+        ObjectMapper mapper = new ObjectMapper();
+        var detector = new ProjectJavaVersionDetector(projects);
+        detector.setStorageWorkspaceService(workspaces);
+        LlmClient client = ignored ->
+                "{\"unit_tests\":[{\"case_id\":1,\"test_class_name\":\"GeneratedServiceTest\",\"test_method_name\":\"case1\",\"package_name\":\"demo\",\"generation_type\":\"NEW_TEST\",\"source_code\":\"package demo; class GeneratedServiceTest { @org.junit.jupiter.api.Test void case1() {} }\"}]}";
+        AIAgentService agent = new AIAgentService(contexts, new PromptManager(mapper), client,
+                new GenerationResponseParser(mapper, Validation.buildDefaultValidatorFactory().getValidator()),
+                new AiContextLogService(mapper, root.resolve("logs").toString()), projects, null, null, detector);
+        agent.setStorageWorkspaceService(workspaces);
+
+        var result = agent.generateUnitTests(1L, java.util.Set.of(1L));
+
+        assertThat(result.unitTests()).hasSize(1);
+        assertThat(result.unitTests().get(0).sourceCode()).startsWith("// GREYTEST_SOURCE_V1 ");
+        assertThat(workspaces.getActiveSourcePath(1L)).isNull();
+    }
+
     private UnitTestContextDto context() {
         MethodContextDto method = new MethodContextDto(1L, "demo.GeneratedService", "send", "void",
                 List.of(), List.of(), "PUBLIC", "public void send() {}", 1, 1, List.of(), List.of(), List.of());

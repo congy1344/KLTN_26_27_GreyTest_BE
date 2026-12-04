@@ -170,11 +170,17 @@ public class StorageWorkspaceService {
     }
 
     /**
-     * Lấy đường dẫn source code hoạt động (ưu tiên ephemeral workspace đang active
-     * nếu có,
-     * ngược lại fallback về storagePath của project).
+     * Lấy đường dẫn source code hoạt động (ưu tiên workspace của scope job/request hiện tại,
+     * kế đến activeWorkspaces; project chưa mã hóa mới fallback về storagePath, không trả về ciphertext).
      */
     public Path getActiveSourcePath(Long projectId) {
+        if (projectId == null) {
+            return null;
+        }
+        Path scoped = com.greytest.service.GenerationJobContext.projectWorkspace(projectId);
+        if (scoped != null && Files.isDirectory(scoped)) {
+            return scoped;
+        }
         java.util.Set<Path> activeSet = activeWorkspaces.get(projectId);
         if (activeSet != null && !activeSet.isEmpty()) {
             for (Path p : activeSet) {
@@ -184,10 +190,36 @@ public class StorageWorkspaceService {
             }
         }
         return projectRepository.findById(projectId)
+                .filter(project -> !Boolean.TRUE.equals(project.getStorageEncrypted()))
                 .map(Project::getStoragePath)
                 .filter(p -> p != null && !p.isBlank())
                 .map(Path::of)
                 .orElse(null);
+    }
+
+    /**
+     * Thực thi tác vụ với đường dẫn source đã giải mã: chỉ tái sử dụng workspace thuộc
+     * cùng scope job/request hiện tại; request độc lập sẽ mở và đóng workspace riêng an toàn.
+     */
+    public <T> T withSourcePath(Long projectId, java.util.function.Function<Path, T> action) {
+        if (projectId == null) {
+            return action.apply(null);
+        }
+        Path scoped = com.greytest.service.GenerationJobContext.projectWorkspace(projectId);
+        if (scoped != null && Files.isDirectory(scoped)) {
+            return action.apply(scoped);
+        }
+        Project project = projectRepository.findById(projectId).orElse(null);
+        if (project == null || project.getStoragePath() == null || project.getStoragePath().isBlank()) {
+            return action.apply(null);
+        }
+        if (!Boolean.TRUE.equals(project.getStorageEncrypted())) {
+            return action.apply(Path.of(project.getStoragePath()));
+        }
+        try (StorageWorkspace ws = acquireWorkspace(project)) {
+            return com.greytest.service.GenerationJobContext.withProjectWorkspace(
+                    projectId, ws.getPath(), () -> action.apply(ws.getPath()));
+        }
     }
 
     /**

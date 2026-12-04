@@ -176,7 +176,8 @@ public class ProjectJavaVersionDetector {
             }
         }
         Project project = projects.findById(projectId).orElse(null);
-        if (project == null || project.getStoragePath() == null || project.getStoragePath().isBlank()) {
+        if (project == null || Boolean.TRUE.equals(project.getStorageEncrypted())
+                || project.getStoragePath() == null || project.getStoragePath().isBlank()) {
             return Optional.empty();
         }
         try {

@@ -587,21 +587,16 @@ public class GenerationContextBuilder {
         if (projectId == null) return analysis;
         java.nio.file.Path activeRoot = activeSourceRoot(projectId);
         if (activeRoot == null) return analysis;
-        boolean isEncrypted = projectRepository.findById(projectId)
-                .map(p -> Boolean.TRUE.equals(p.getStorageEncrypted())).orElse(false);
-        boolean isEphemeral = storageWorkspaceService != null && storageWorkspaceService.getActiveSourcePath(projectId) != null;
-        if (isEncrypted && !isEphemeral) {
-            return analysis;
-        }
         return sourceAnalysis(projectId, activeRoot, false);
     }
 
     java.nio.file.Path activeSourceRoot(Long projectId) {
         if (storageWorkspaceService != null && projectId != null) {
-            java.nio.file.Path active = storageWorkspaceService.getActiveSourcePath(projectId);
-            if (active != null) return active;
+            return storageWorkspaceService.getActiveSourcePath(projectId);
         }
-        return projectRepository.findById(projectId).map(Project::getStoragePath)
+        return projectRepository.findById(projectId)
+                .filter(project -> !Boolean.TRUE.equals(project.getStorageEncrypted()))
+                .map(Project::getStoragePath)
                 .filter(path -> !path.isBlank()).map(java.nio.file.Path::of).orElse(null);
     }
 
