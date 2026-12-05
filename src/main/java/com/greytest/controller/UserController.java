@@ -1,12 +1,15 @@
 package com.greytest.controller;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.greytest.dto.UserNotificationDto;
@@ -82,11 +85,16 @@ public class UserController {
         return adminService.getUserFeedbacks(user.getId());
     }
 
-    /** Lấy danh sách thông báo tổng hợp (admin, thanh toán, tác vụ hệ thống hoàn thành). */
+    /** Lấy danh sách thông báo tổng hợp (hỗ trợ phân trang con trỏ before & limit khi cuộn xem thông báo cũ). */
     @GetMapping("/notifications")
     public List<UserNotificationDto> getNotifications(
-            @RequestHeader("Authorization") String authorization) {
+            @RequestHeader("Authorization") String authorization,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime before,
+            @RequestParam(required = false) Integer limit) {
         AuthUser user = authService.currentUser(authorization);
-        return notificationService.getUserNotifications(user);
+        if (before == null && limit == null) {
+            return notificationService.getUserNotifications(user);
+        }
+        return notificationService.getUserNotifications(user, before, limit);
     }
 }

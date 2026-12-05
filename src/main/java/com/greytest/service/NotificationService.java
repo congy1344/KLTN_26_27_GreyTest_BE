@@ -37,6 +37,16 @@ import com.greytest.repository.UserFeedbackRepository;
 public class NotificationService {
 
     private static final Logger log = LoggerFactory.getLogger(NotificationService.class);
+    private static final int DEFAULT_LIMIT = 20;
+    private static final int MAX_LIMIT = 50;
+    private static final List<ActivityAction> NOTIFICATION_ACTIONS = List.of(
+            ActivityAction.GENERATE_BUSINESS_RULE,
+            ActivityAction.GENERATE_TEST_PLAN,
+            ActivityAction.GENERATE_TEST_CASE,
+            ActivityAction.GENERATE_UNIT_TEST,
+            ActivityAction.COVERAGE_REFINEMENT,
+            ActivityAction.USER_UPGRADE_TIER,
+            ActivityAction.USER_CANCEL_TIER);
 
     private final UserFeedbackRepository feedbackRepository;
     private final PaymentTransactionRepository paymentRepository;
@@ -56,9 +66,15 @@ public class NotificationService {
     }
 
     public List<UserNotificationDto> getUserNotifications(AuthUser user) {
+        return getUserNotifications(user, null, DEFAULT_LIMIT);
+    }
+
+    /** Lấy danh sách thông báo theo phân trang con trỏ (createdAt < before) để tránh tải dư dữ liệu cũ. */
+    public List<UserNotificationDto> getUserNotifications(AuthUser user, LocalDateTime before, Integer limit) {
         if (user == null || user.getId() == null) {
             return List.of();
         }
+        int safeLimit = limit == null ? DEFAULT_LIMIT : Math.max(1, Math.min(limit, MAX_LIMIT));
         Long userId = user.getId();
         List<UserNotificationDto> notifications = new ArrayList<>();
 
@@ -171,7 +187,13 @@ public class NotificationService {
 
         if (activityRepository != null) {
             try {
-                List<UserActivityLog> activities = activityRepository.findByUserIdOrderByCreatedAtDesc(userId, PageRequest.of(0, 30));
+                // Chỉ lấy các action phát sinh thông báo và lọc before ngay trong SQL để bỏ qua log LLM_CALL.
+                PageRequest page = PageRequest.of(0, safeLimit);
+                List<UserActivityLog> activities = before == null
+                        ? activityRepository.findByUserIdAndActionTypeInOrderByCreatedAtDesc(
+                                userId, NOTIFICATION_ACTIONS, page)
+                        : activityRepository.findByUserIdAndActionTypeInAndCreatedAtBeforeOrderByCreatedAtDesc(
+                                userId, NOTIFICATION_ACTIONS, before, page);
                 for (UserActivityLog logItem : activities) {
                     ActivityAction action = logItem.getActionType();
                     if (action == null) continue;
@@ -252,11 +274,11 @@ public class NotificationService {
             }
         }
 
-        // Sắp xếp thời gian mới nhất lên đầu, giới hạn 50 thông báo gần nhất
+        // Lọc theo con trỏ before (nếu có), sắp xếp mới nhất lên đầu và cắt đúng safeLimit.
         return notifications.stream()
-                .filter(n -> n.createdAt() != null)
+                .filter(n -> n.createdAt() != null && (before == null || n.createdAt().isBefore(before)))
                 .sorted(Comparator.comparing(UserNotificationDto::createdAt, Comparator.nullsLast(Comparator.reverseOrder())))
-                .limit(50)
+                .limit(safeLimit)
                 .toList();
     }
 }

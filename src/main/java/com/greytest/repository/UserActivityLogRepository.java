@@ -1,6 +1,7 @@
 package com.greytest.repository;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -31,6 +32,12 @@ public interface UserActivityLogRepository
     long countByActionTypeInAndCreatedAtAfter(List<ActivityAction> actionTypes, LocalDateTime fromDate);
 
     List<UserActivityLog> findByUserIdOrderByCreatedAtDesc(Long userId, Pageable pageable);
+
+    List<UserActivityLog> findByUserIdAndActionTypeInOrderByCreatedAtDesc(
+            Long userId, Collection<ActivityAction> actionTypes, Pageable pageable);
+
+    List<UserActivityLog> findByUserIdAndActionTypeInAndCreatedAtBeforeOrderByCreatedAtDesc(
+            Long userId, Collection<ActivityAction> actionTypes, LocalDateTime before, Pageable pageable);
 
     List<UserActivityLog> findByUserIdAndActionTypeOrderByCreatedAtDesc(Long userId, ActivityAction actionType, Pageable pageable);
 

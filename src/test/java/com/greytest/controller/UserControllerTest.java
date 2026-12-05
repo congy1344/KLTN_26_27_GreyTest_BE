@@ -148,4 +148,22 @@ class UserControllerTest {
         mvc.perform(get("/api/user/notifications")).andExpect(status().isUnauthorized());
         verifyNoInteractions(notificationService);
     }
+
+    @Test
+    void getNotificationsPassesBeforeAndLimitToService() throws Exception {
+        AuthUser user = new AuthUser();
+        user.setId(42L);
+        when(authService.currentUser("Bearer token")).thenReturn(user);
+        LocalDateTime cursor = LocalDateTime.of(2026, 12, 4, 22, 0, 0);
+
+        when(notificationService.getUserNotifications(user, cursor, 21)).thenReturn(List.of());
+
+        mvc.perform(get("/api/user/notifications")
+                        .param("before", "2026-12-04T22:00:00")
+                        .param("limit", "21")
+                        .header("Authorization", "Bearer token"))
+                .andExpect(status().isOk());
+
+        verify(notificationService).getUserNotifications(user, cursor, 21);
+    }
 }

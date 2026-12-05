@@ -95,7 +95,8 @@ class NotificationServiceTest {
         act.setActionType(ActivityAction.GENERATE_UNIT_TEST);
         act.setRelatedProjectId(5L);
         act.setCreatedAt(LocalDateTime.now().minusMinutes(30));
-        when(activityRepository.findByUserIdOrderByCreatedAtDesc(eq(10L), any(Pageable.class))).thenReturn(List.of(act));
+        when(activityRepository.findByUserIdAndActionTypeInOrderByCreatedAtDesc(
+                eq(10L), anyCollection(), any(Pageable.class))).thenReturn(List.of(act));
 
         List<UserNotificationDto> result = notificationService.getUserNotifications(user);
 
@@ -193,5 +194,48 @@ class NotificationServiceTest {
         assertThat(notif.title()).isEqualTo("Phản hồi từ Quản trị viên (Đã phản hồi)");
         assertThat(notif.message()).contains("Đội ngũ kỹ thuật đang kiểm tra");
         assertThat(notif.id()).startsWith("feedback-11-");
+    }
+
+    @Test
+    void supportsCursorPaginationWithBeforeAndLimit() {
+        AuthUser user = new AuthUser();
+        user.setId(40L);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 4, 22, 0, 0);
+
+        UserActivityLog newer = new UserActivityLog();
+        newer.setId(1L);
+        newer.setUserId(40L);
+        newer.setActionType(ActivityAction.GENERATE_TEST_PLAN);
+        newer.setCreatedAt(now);
+
+        UserActivityLog older1 = new UserActivityLog();
+        older1.setId(2L);
+        older1.setUserId(40L);
+        older1.setActionType(ActivityAction.GENERATE_TEST_CASE);
+        older1.setCreatedAt(now.minusMinutes(10));
+
+        UserActivityLog older2 = new UserActivityLog();
+        older2.setId(3L);
+        older2.setUserId(40L);
+        older2.setActionType(ActivityAction.GENERATE_UNIT_TEST);
+        older2.setCreatedAt(now.minusMinutes(20));
+
+        UserActivityLog older3 = new UserActivityLog();
+        older3.setId(4L);
+        older3.setUserId(40L);
+        older3.setActionType(ActivityAction.COVERAGE_REFINEMENT);
+        older3.setCreatedAt(now.minusMinutes(30));
+
+        when(activityRepository.findByUserIdAndActionTypeInAndCreatedAtBeforeOrderByCreatedAtDesc(
+                eq(40L), anyCollection(), eq(now), any(Pageable.class)))
+                .thenReturn(List.of(older1, older2, older3));
+
+        List<UserNotificationDto> page = notificationService.getUserNotifications(user, now, 2);
+
+        assertThat(page).hasSize(2);
+        assertThat(page.get(0).id()).isEqualTo("act-2");
+        assertThat(page.get(1).id()).isEqualTo("act-3");
+        verify(activityRepository).findByUserIdAndActionTypeInAndCreatedAtBeforeOrderByCreatedAtDesc(
+                eq(40L), anyCollection(), eq(now), eq(org.springframework.data.domain.PageRequest.of(0, 2)));
     }
 }
