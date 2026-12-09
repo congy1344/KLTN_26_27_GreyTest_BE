@@ -28,10 +28,14 @@ def main():
     assert 400 <= status < 500 and "application/json" in headers.get("Content-Type", ""), "API error became SPA HTML"
     json.loads(body)
 
-    for path in ("/api/payment", "/api/payment/vnpay-callback", "/api/payment;x/vnpay-callback"):
-        status, _, body = request(base_url, path)
-        assert status == 503 and json.loads(body)["code"] == "PAYMENT_DISABLED", "Payment route was not blocked"
-    print("PASS: proxy ping, SPA deep link, API JSON error, disabled payment")
+    status, headers, body = request(base_url, "/api/payment/packages")
+    assert status == 200 and "application/json" in headers.get("Content-Type", ""), "Payment packages route failed"
+    assert isinstance(json.loads(body), list), "Payment packages response is not a JSON list"
+
+    status, headers, body = request(base_url, "/api/payment/vnpay-callback")
+    assert status == 400 and "application/json" in headers.get("Content-Type", ""), "VNPay callback did not reach backend"
+    assert json.loads(body).get("status") == "FAILED", "Unsigned VNPay callback was not rejected"
+    print("PASS: proxy ping, SPA deep link, API JSON error, payment routes")
 
 
 if __name__ == "__main__":

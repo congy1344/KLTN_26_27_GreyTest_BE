@@ -237,7 +237,7 @@ Kiểm tra lần lượt:
 - Trang login và refresh một URL sâu của React hoạt động.
 - Register/login, upload fixture demo mới, chạy pipeline bằng mock, download artifact.
 - Restart/recreate giữ DB và toàn bộ source/coverage/revisions.
-- Cấu hình demo chặn prefix `/api/payment*` tại edge bằng 503; giữ code VNPay, không coi payment đang vận hành. Nếu cần sandbox payment, làm một đợt cấu hình/kiểm tra riêng.
+- Prefix `/api/payment*` đã mở qua proxy `/api` để demo VNPay Sandbox; kiểm tra bằng `smoke-aws.py` (`/api/payment/packages` trả 200, `/api/payment/vnpay-callback` thiếu chữ ký trả 400 JSON `FAILED`). Nhớ khai báo `VNPAY_*` trong `/opt/greytest/config/.env`.
 - Cấp ADMIN đầu tiên theo [runbook mục 5.1](aws-runbook.md#51-cấp-admin-đầu-tiên-sau-khi-user-tự-đăng-ký): user tự đăng ký, operator xác minh đúng ID/email rồi cấp role trong transaction qua psql nội bộ. Đăng nhập ADMIN qua `/admin/login`.
 - Đo `sudo docker stats --no-stream`, disk và CPU credit; chưa kết luận 2 GiB đủ chỉ vì trang login mở được.
 

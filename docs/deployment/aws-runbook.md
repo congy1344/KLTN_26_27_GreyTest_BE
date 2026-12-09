@@ -27,7 +27,7 @@ Ngày 22/10/2026. Đọc [các bước AWS Console](aws-console-steps.md) để 
 
 Volume được đặt theo project; `-p greytest-local` và `-p greytest-restore` có dữ liệu riêng. Không đổi project production khi update. Không dùng `down -v`, `volume prune` hoặc lệnh xóa volume trong cập nhật thông thường.
 
-Bản demo này chặn prefix `/api/payment*` tại Caddy bằng **503 / PAYMENT_DISABLED**, gồm cả biến thể có path parameter. Code VNPay vẫn được giữ; payment không được coi là đã triển khai. API `/api` giữ nguyên prefix, còn URL sâu React dùng SPA fallback.
+Prefix `/api/payment*` được chuyển tiếp vào backend qua handle `/api` để chạy demo VNPay Sandbox (cấu hình `VNPAY_*` trong `/opt/greytest/config/.env`). API `/api` giữ nguyên prefix, còn URL sâu React dùng SPA fallback.
 
 ## 2. Chuẩn bị và kiểm tra local
 
@@ -207,7 +207,7 @@ exit
 
 Chỉ có bundle đã load được sử dụng: `--no-build --pull never` tránh build hoặc tải nhầm image trên VM. Build context `../frontend` trong Compose chỉ phục vụ build local; deploy không cần folder source frontend. [Compose up](https://docs.docker.com/reference/cli/docker/compose/up/).
 
-Smoke kiểm tra `/api/ping`, refresh deep link React, API lỗi vẫn là JSON và payment bị chặn. Nó chưa kiểm tra toàn bộ pipeline, DB backup hoặc provider thật. Nếu HTTPS chưa sẵn sàng, kiểm tra DNS/80/443 trước; không dùng `curl -k` để đánh dấu nghiệm thu.
+Smoke kiểm tra `/api/ping`, refresh deep link React, API lỗi vẫn là JSON và route thanh toán (`/api/payment/packages` trả `200`, `/api/payment/vnpay-callback` thiếu chữ ký trả `400` JSON `FAILED`). Nó chưa kiểm tra toàn bộ pipeline, DB backup hoặc provider thật. Nếu HTTPS chưa sẵn sàng, kiểm tra DNS/80/443 trước; không dùng `curl -k` để đánh dấu nghiệm thu.
 
 Đăng ký user demo mới, login, upload source fixture và kiểm tra pipeline bằng mock. Cloud DB mới tránh đường dẫn source Windows cũ. Cấp ADMIN theo mục 5.1 dưới đây; không tạo mật khẩu ADMIN mặc định. Chuyển provider thật bằng editor khi có key/quota và chạy một job nhỏ, rồi đo RAM/CPU/disk. AWS credit không thanh toán API AI bên ngoài AWS.
 

@@ -14,8 +14,8 @@ Luận văn (mục 4.2, 4.5) và `greytest.drawio` đã trình bày sandbox và 
 
 ## 2. VNPay
 
-- [ ] Bỏ khối chặn `@payment` trong `frontend/Caddyfile` (đang trả 503 `PAYMENT_DISABLED`).
-- [ ] Sửa `smoke-aws.py` và mục 1 của `aws-runbook.md`: đang coi "payment bị chặn" là đúng.
+- [x] Bỏ khối chặn `@payment` trong `frontend/Caddyfile` (đang trả 503 `PAYMENT_DISABLED`).
+- [x] Sửa `smoke-aws.py` và mục 1 của `aws-runbook.md`: đang coi "payment bị chặn" là đúng.
 - [ ] Truyền vào service `backend` của compose: `VNPAY_TMN_CODE`, `VNPAY_HASH_SECRET`, `VNPAY_PAY_URL`, `VNPAY_RETURN_URL` (`https://<tên miền>/payment/vnpay-return`).
 - [ ] Không dùng khóa bí mật mặc định đang ghi cứng trong `VnpayService.java` / `application.yml`; đặt khóa riêng.
 - [ ] Chưa có IPN: người dùng đóng trình duyệt trước khi quay về thì giao dịch giữ trạng thái PENDING.
