@@ -166,4 +166,11 @@ class UserControllerTest {
 
         verify(notificationService).getUserNotifications(user, cursor, 21);
     }
+
+    @Test
+    void upgradeProEndpointIsRemoved() throws Exception {
+        mvc.perform(post("/api/user/upgrade-pro").header("Authorization", "Bearer token"))
+                .andExpect(status().isNotFound());
+        verifyNoInteractions(userService);
+    }
 }

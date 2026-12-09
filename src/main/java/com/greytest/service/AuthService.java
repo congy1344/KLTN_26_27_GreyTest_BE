@@ -144,6 +144,7 @@ public class AuthService {
     private final PasswordResetMailService mailService;
     private final GoogleTokenVerifier googleTokenVerifier;
     private final com.greytest.security.waf.TrustedProxyResolver trustedProxyResolver;
+    private boolean devOtpFallbackEnabled = true;
 
     public AuthService(
             AuthUserRepository userRepository,
@@ -198,6 +199,13 @@ public class AuthService {
         this.googleTokenVerifier = googleTokenVerifier;
         this.trustedProxyResolver = trustedProxyResolver != null ? trustedProxyResolver
                 : new com.greytest.security.waf.TrustedProxyResolver();
+    }
+
+    // Chặn trả mã OTP/resetUrl qua API trên môi trường production (profile aws) khi thiếu SMTP.
+    @Autowired
+    public void setDevOtpFallbackEnabled(
+            @Value("${greytest.auth.dev-otp-fallback-enabled:true}") boolean devOtpFallbackEnabled) {
+        this.devOtpFallbackEnabled = devOtpFallbackEnabled;
     }
 
     /**
@@ -327,6 +335,15 @@ public class AuthService {
                     "Đã gửi mã OTP 6 chữ số tới " + email + ". Vui lòng kiểm tra hộp thư Gmail để xác thực tài khoản.",
                     true,
                     null);
+        }
+
+        if (!devOtpFallbackEnabled) {
+            registrationPendingMap.remove(email, pendingEntry);
+            registrationCooldownMap.remove(email);
+            throw new AuthException(
+                    "MAIL_NOT_CONFIGURED",
+                    "Dịch vụ email chưa được cấu hình. Vui lòng thử lại sau",
+                    HttpStatus.SERVICE_UNAVAILABLE);
         }
 
         if (mailService != null) {
@@ -521,6 +538,15 @@ public class AuthService {
                     null);
         }
 
+        if (!devOtpFallbackEnabled) {
+            passwordResetOtpMap.remove(email, otpEntry);
+            otpCooldownMap.remove(email);
+            throw new AuthException(
+                    "MAIL_NOT_CONFIGURED",
+                    "Dịch vụ email chưa được cấu hình. Vui lòng thử lại sau",
+                    HttpStatus.SERVICE_UNAVAILABLE);
+        }
+
         String resetToken = issuePasswordResetToken(user);
         String resetUrl = mailService != null
                 ? mailService.buildResetUrl(resetToken)
@@ -712,8 +738,9 @@ public class AuthService {
         }
 
         user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
+        invalidateSessions(user);
         userRepository.save(user);
-        return new PasswordActionResponse("Đổi mật khẩu thành công");
+        return new PasswordActionResponse("Đổi mật khẩu thành công", issueToken(user));
     }
 
     /**

@@ -213,10 +213,19 @@ class AuthServiceTest {
                 .isInstanceOf(AuthException.class)
                 .matches(e -> "INVALID_CURRENT_PASSWORD".equals(((AuthException) e).getCode()));
 
-        // Đổi mật khẩu hợp lệ
+        // Đổi mật khẩu hợp lệ -> thu hồi phiên cũ và cấp token mới
         var res = authService.changePassword(bearer,
                 new ChangePasswordRequest("correct-password", "NewValidPass123", "NewValidPass123"));
         assertThat(res.message()).contains("thành công");
+        assertThat(res.token()).isNotBlank();
+        assertThat(existingUser.getSessionsValidFrom()).isNotNull();
+        assertThat(authService.currentUser("Bearer " + res.token())).isSameAs(existingUser);
+
+        // Mô phỏng token cũ phát hành trước thời điểm đổi mật khẩu phải bị từ chối
+        existingUser.setSessionsValidFrom(existingUser.getSessionsValidFrom().plusSeconds(2));
+        assertThatThrownBy(() -> authService.currentUser(bearer))
+                .isInstanceOf(AuthException.class)
+                .matches(e -> ((AuthException) e).getStatus() == HttpStatus.UNAUTHORIZED);
 
         // Đăng nhập bằng mật khẩu mới
         assertThat(authService.login(new LoginRequest("user@greytest.dev", "NewValidPass123")).token()).isNotBlank();
@@ -564,6 +573,34 @@ class AuthServiceTest {
         RegisterResponse res = okService.register(new RegisterRequest("user@greytest.dev", "password123", "User"));
         assertThat(res.mailSent()).isTrue();
         assertThat(res.devOtp()).isNull();
+    }
+
+    @Test
+    void rejectsDevOtpFallbackWhenDisabledAndSmtpNotConfigured() {
+        AuthUserRepository repository = mock(AuthUserRepository.class);
+        AuthUser existingUser = user(UserRole.USER);
+        when(repository.findByEmailIgnoreCase("newbie@greytest.dev")).thenReturn(Optional.empty());
+        when(repository.findByEmailIgnoreCase("user@greytest.dev")).thenReturn(Optional.of(existingUser));
+
+        AuthService prodService = new AuthService(repository, TOKEN_SECRET);
+        prodService.setDevOtpFallbackEnabled(false);
+
+        assertThatThrownBy(() -> prodService.register(new RegisterRequest("newbie@greytest.dev", "password123", "Newbie")))
+                .isInstanceOfSatisfying(AuthException.class, ex -> {
+                    assertThat(ex.getCode()).isEqualTo("MAIL_NOT_CONFIGURED");
+                    assertThat(ex.getStatus()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                });
+        // Đảm bảo không bị kẹt cooldown khi từ chối do thiếu SMTP
+        assertThatThrownBy(() -> prodService.register(new RegisterRequest("newbie@greytest.dev", "password123", "Newbie")))
+                .isInstanceOfSatisfying(AuthException.class, ex -> assertThat(ex.getCode()).isEqualTo("MAIL_NOT_CONFIGURED"));
+
+        assertThatThrownBy(() -> prodService.forgotPassword(new ForgotPasswordRequest("user@greytest.dev")))
+                .isInstanceOfSatisfying(AuthException.class, ex -> {
+                    assertThat(ex.getCode()).isEqualTo("MAIL_NOT_CONFIGURED");
+                    assertThat(ex.getStatus()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                });
+        assertThatThrownBy(() -> prodService.forgotPassword(new ForgotPasswordRequest("user@greytest.dev")))
+                .isInstanceOfSatisfying(AuthException.class, ex -> assertThat(ex.getCode()).isEqualTo("MAIL_NOT_CONFIGURED"));
     }
 
     private AuthUser user(UserRole role) {

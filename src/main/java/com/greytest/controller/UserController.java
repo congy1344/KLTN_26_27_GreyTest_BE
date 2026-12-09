@@ -44,15 +44,6 @@ public class UserController {
     }
 
     /**
-     * Nâng cấp tài khoản người dùng hiện tại lên gói PRO.
-     */
-    @PostMapping("/upgrade-pro")
-    public UserQuotaResponse upgradeToPro(@RequestHeader("Authorization") String authorization) {
-        AuthUser user = authService.currentUser(authorization);
-        return userService.upgradeToPro(user);
-    }
-
-    /**
      * Lấy thông tin hạn mức quota LLM của người dùng hiện tại.
      */
     @GetMapping("/quota")

@@ -1,5 +1,7 @@
 # Tách profile để deploy không đổi hành vi dev hiện có.
 greytest:
+  auth:
+    dev-otp-fallback-enabled: ${GREYTEST_AUTH_DEV_OTP_FALLBACK_ENABLED:false}
   llm-cache:
     max-entries: ${GREYTEST_LLM_CACHE_MAX_ENTRIES:100}
   llm-batch:
