@@ -132,6 +132,7 @@ public class CoverageService {
         } else {
             ProjectStatus status = scopedStatuses.status(projectId, scope);
             if (status != ProjectStatus.TEST_GENERATED && status != ProjectStatus.COVERAGE_ANALYZED
+                    && status != ProjectStatus.COMPLETED
                     && !scopedStatuses.onlyUnitTestsMissing(projectId, scope, ProjectStatus.TEST_GENERATED)) {
                 throw new InvalidProjectStatusException("Module chỉ upload coverage sau khi đã duyệt BR và sinh đủ Test Plan, Test Case, Unit Test.");
             }

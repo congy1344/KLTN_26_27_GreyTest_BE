@@ -355,6 +355,43 @@ class CoverageServiceTest {
         assertThat(coverage.coveredLines()).isEqualTo(4);
     }
 
+    @Test
+    void uploadAllowsReuploadWhenScopedStatusIsCompleted(@TempDir Path dir) throws Exception {
+        Project project = new Project();
+        project.setId(5L);
+        project.setStatus(ProjectStatus.COMPLETED);
+        when(projects.findById(5L)).thenReturn(Optional.of(project));
+
+        var scope = new ServiceScopeResolver.ServiceScope(".", java.util.Set.of(), java.util.Set.of());
+        when(scopeResolver.resolve(5L, ".")).thenReturn(scope);
+        when(scopedStatuses.status(5L, scope)).thenReturn(ProjectStatus.COMPLETED);
+
+        Path xml = Files.createFile(dir.resolve("jacoco.xml"));
+        MultipartFile file = org.mockito.Mockito.mock(MultipartFile.class);
+        when(storage.storeCoverageXml(5L, file)).thenReturn(xml);
+        when(parser.parse(any())).thenReturn(new ParsedReport(10, 9, 4, 3, List.of(), List.of()));
+        when(reports.save(any())).thenAnswer(invocation -> {
+            var saved = invocation.getArgument(0, com.greytest.entity.CoverageReport.class);
+            saved.setId(2L);
+            return saved;
+        });
+        when(details.saveAll(any())).thenReturn(List.of());
+        when(rules.findByProjectIdAndStatus(5L, ReviewStatus.APPROVED)).thenReturn(List.of());
+        when(classes.findByProjectId(5L)).thenReturn(List.of());
+        when(plans.findByProjectId(5L)).thenReturn(List.of());
+        when(reports.findByProjectIdAndServicePath(5L, "."))
+                .thenReturn(List.of(report(1L, "70.00"), report(2L, "90.00")));
+
+        var dto = service.upload(5L, ".", file);
+
+        assertThat(dto.round()).isEqualTo(2);
+        assertThat(dto.lineCoverage()).isEqualTo(new BigDecimal("90.00"));
+        assertThat(dto.branchCoverage()).isEqualTo(new BigDecimal("75.00"));
+        assertThat(dto.previousLineCoverage()).isEqualTo(new BigDecimal("70.00"));
+        assertThat(project.getStatus()).isEqualTo(ProjectStatus.COMPLETED);
+        verify(projects, never()).save(any());
+    }
+
     private void stubServiceCoverage(Path dir, List<JavaClass> javaClasses, List<ParsedClass> parsedClasses)
             throws Exception {
         Project project = new Project();
