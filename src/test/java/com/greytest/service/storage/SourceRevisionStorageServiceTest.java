@@ -276,4 +276,52 @@ class SourceRevisionStorageServiceTest {
         String hash2 = service.computeContentHash(baseline.logicalRoot());
         assertThat(hash2).isEqualTo(baseline.contentHash());
     }
+
+    @Test
+    void storesZipSnapshotWithWindowsBackslashEntries(@TempDir Path tempDir) throws IOException {
+        SourceRevisionStorageService service = new SourceRevisionStorageService(tempDir.toString());
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry("src\\main\\"));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("src\\main\\java\\App.java"));
+            zos.write("class App {}".getBytes());
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("target\\classes\\App.class"));
+            zos.write(new byte[] {1, 2, 3});
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("pom.xml"));
+            zos.write("<project/>".getBytes());
+            zos.closeEntry();
+        }
+
+        SnapshotResult result = service.storeZipSnapshot(
+                new MockMultipartFile("file", "win-project.zip", "application/zip", baos.toByteArray()));
+
+        assertThat(result.logicalRoot().resolve("src/main/java/App.java")).isRegularFile();
+        assertThat(result.logicalRoot().resolve("pom.xml")).isRegularFile();
+        assertThat(result.logicalRoot().resolve("target")).doesNotExist();
+    }
+
+    @Test
+    void rejectsBackslashZipSlipEntry(@TempDir Path tempDir) throws IOException {
+        SourceRevisionStorageService service = new SourceRevisionStorageService(tempDir.toString());
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry("pom.xml"));
+            zos.write("<project/>".getBytes());
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("..\\evil.txt"));
+            zos.write("must not escape".getBytes());
+            zos.closeEntry();
+        }
+
+        assertThatThrownBy(() -> service.storeZipSnapshot(
+                new MockMultipartFile("file", "bad-win.zip", "application/zip", baos.toByteArray())))
+                .isInstanceOf(InvalidProjectSourceException.class);
+    }
 }

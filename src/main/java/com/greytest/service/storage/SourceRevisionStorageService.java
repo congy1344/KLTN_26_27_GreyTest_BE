@@ -257,12 +257,14 @@ public class SourceRevisionStorageService {
     }
 
     private long extractEntry(ZipInputStream zis, ZipEntry entry, Path dir, long totalBytes) throws IOException {
-        Path target = dir.resolve(entry.getName()).normalize();
-        if (!target.startsWith(dir)) {
+        String normalizedName = FileStorageService.normalizeZipEntryName(entry.getName());
+        boolean directory = entry.isDirectory() || normalizedName.endsWith("/");
+        Path target = dir.resolve(normalizedName).normalize();
+        if (!target.startsWith(dir) || (!directory && target.equals(dir))) {
             throw new InvalidProjectSourceException("File ZIP chứa đường dẫn không hợp lệ: " + entry.getName());
         }
         boolean excluded = isExcludedPath(dir.relativize(target));
-        if (entry.isDirectory()) {
+        if (directory) {
             if (!excluded) {
                 Files.createDirectories(target);
             }
@@ -271,7 +273,7 @@ public class SourceRevisionStorageService {
         }
         long entryBytes = 0;
         byte[] buffer = new byte[8192];
-        try (OutputStream output = excluded || entry.isDirectory()
+        try (OutputStream output = excluded || directory
                 ? OutputStream.nullOutputStream()
                 : Files.newOutputStream(target)) {
             int read;

@@ -45,6 +45,43 @@ class FileStorageServiceTest {
     }
 
     @Test
+    void extractsWindowsBackslashZipEntriesIntoDirectories() throws IOException {
+        FileStorageService service = new FileStorageService(tmp.toString());
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(bos)) {
+            for (String dirEntry : new String[] { "src\\main\\", "src\\main\\java\\" }) {
+                zos.putNextEntry(new ZipEntry(dirEntry));
+                zos.closeEntry();
+            }
+            zos.putNextEntry(new ZipEntry("src\\main\\java\\com\\example\\prime\\service\\PrimeCalculatorService.java"));
+            zos.write("class PrimeCalculatorService {}".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("pom.xml"));
+            zos.write("<project/>".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Path dir = service.storeZip(new MockMultipartFile("file", "win.zip", "application/zip", bos.toByteArray()));
+
+        assertThat(FileStorageService.normalizeZipEntryName("src\\main\\java\\App.java"))
+                .isEqualTo("src/main/java/App.java");
+        assertThat(dir.resolve("src/main")).isDirectory();
+        Path javaFile = dir.resolve("src/main/java/com/example/prime/service/PrimeCalculatorService.java");
+        assertThat(javaFile).isRegularFile();
+        assertThat(Files.readString(javaFile)).isEqualTo("class PrimeCalculatorService {}");
+    }
+
+    @Test
+    void rejectsBackslashZipSlipEntry() {
+        FileStorageService service = new FileStorageService(tmp.toString());
+        byte[] zip = zipOf("..\\evil.txt", "pwned");
+
+        assertThatThrownBy(() ->
+                service.storeZip(new MockMultipartFile("file", "bad-win.zip", "application/zip", zip)))
+                .isInstanceOf(InvalidProjectSourceException.class);
+    }
+
+    @Test
     void deleteRemovesDirectory() throws IOException {
         FileStorageService service = new FileStorageService(tmp.toString());
         Path dir = service.storeZip(new MockMultipartFile("file", "app.zip", "application/zip",

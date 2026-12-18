@@ -87,13 +87,23 @@ public class FileStorageService {
         }
     }
 
+    /** Chuẩn hóa đường dẫn entry ZIP từ Windows ('\') sang '/' để giải nén đúng thư mục trên Linux. */
+    static String normalizeZipEntryName(String entryName) {
+        if (entryName == null || entryName.isBlank()) {
+            throw new InvalidProjectSourceException("File ZIP chứa đường dẫn không hợp lệ: " + entryName);
+        }
+        return entryName.replace('\\', '/');
+    }
+
     private void extractEntry(ZipInputStream zis, ZipEntry entry, Path dir) throws IOException {
+        String normalizedName = normalizeZipEntryName(entry.getName());
+        boolean directory = entry.isDirectory() || normalizedName.endsWith("/");
         // Chống zip-slip: entry không được trỏ ra ngoài thư mục đích
-        Path target = dir.resolve(entry.getName()).normalize();
-        if (!target.startsWith(dir)) {
+        Path target = dir.resolve(normalizedName).normalize();
+        if (!target.startsWith(dir) || (!directory && target.equals(dir))) {
             throw new InvalidProjectSourceException("File ZIP chứa đường dẫn không hợp lệ: " + entry.getName());
         }
-        if (entry.isDirectory()) {
+        if (directory) {
             Files.createDirectories(target);
         } else {
             Files.createDirectories(target.getParent());
