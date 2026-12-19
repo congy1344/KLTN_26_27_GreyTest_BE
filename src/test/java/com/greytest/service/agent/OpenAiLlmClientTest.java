@@ -403,4 +403,200 @@ class OpenAiLlmClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void failsOverToHealthyKeyAndSkipsExhaustedKeyOnSubsequentCalls() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        java.util.List<String> seenAuthHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger deadStatus = new java.util.concurrent.atomic.AtomicInteger(429);
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            seenAuthHeaders.add(auth);
+            if ("Bearer dead-key".equals(auth)) {
+                byte[] bytes = "{\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\"}}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(deadStatus.get(), bytes.length);
+                exchange.getResponseBody().write(bytes);
+            } else {
+                byte[] bytes = "{\"choices\":[{\"message\":{\"content\":\"ok-from-healthy\"}}]}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            OpenAiLlmClient client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5),
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+            client.setApiKeys(java.util.List.of("dead-key", "healthy-key"));
+
+            assertThat(client.complete("first")).isEqualTo("ok-from-healthy");
+            assertThat(seenAuthHeaders).containsExactly("Bearer dead-key", "Bearer healthy-key");
+
+            seenAuthHeaders.clear();
+            assertThat(client.complete("second")).isEqualTo("ok-from-healthy");
+            assertThat(client.complete("third")).isEqualTo("ok-from-healthy");
+            // Lượt thứ 3 bắt đầu từ slot 0 (dead-key) nên chứng minh cooldown thực sự bỏ qua key hỏng.
+            assertThat(seenAuthHeaders).containsExactly("Bearer healthy-key", "Bearer healthy-key");
+
+            // Cập nhật lại danh sách key xóa cooldown cũ và xử lý cả HTTP 402; key trùng được loại bỏ.
+            seenAuthHeaders.clear();
+            deadStatus.set(402);
+            client.setApiKeys(java.util.List.of("healthy-key", "healthy-key", "dead-key"));
+            assertThat(client.getApiKeys()).containsExactly("healthy-key", "dead-key");
+            assertThat(client.complete("reset-1")).isEqualTo("ok-from-healthy");
+            assertThat(client.complete("reset-2")).isEqualTo("ok-from-healthy");
+            // keyIndex đang là 3 nên reset-1 bắt đầu từ slot 1 (dead-key), bị 402 rồi nhảy sang healthy-key;
+            // reset-2 bắt đầu từ slot 0 (healthy-key).
+            assertThat(seenAuthHeaders).containsExactly("Bearer dead-key", "Bearer healthy-key", "Bearer healthy-key");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void failsOverOnRateLimit429AndThrowsRetryableWhenAllKeysRateLimited() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        java.util.List<String> seenAuthHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            seenAuthHeaders.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            byte[] bytes = "{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(429, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        try {
+            OpenAiLlmClient client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5),
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+            client.setApiKeys(java.util.List.of("k1", "k2"));
+
+            assertThatThrownBy(() -> client.complete("prompt"))
+                    .isInstanceOfSatisfying(LlmResponseException.class, error -> {
+                        assertThat(error.isRetryable()).isTrue();
+                        assertThat(error.isProviderFailure()).isTrue();
+                    });
+            assertThat(seenAuthHeaders).containsExactly("Bearer k1", "Bearer k2");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void throwsNonRetryableProviderErrorWhenAllKeysExhausted() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        java.util.List<String> seenAuthHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            seenAuthHeaders.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            byte[] bytes = "{\"error\":{\"message\":\"Insufficient balance\",\"type\":\"insufficient_quota\"}}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(429, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        try {
+            OpenAiLlmClient client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5),
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+            client.setApiKeys(java.util.List.of("k1", "k2"));
+
+            assertThatThrownBy(() -> client.complete("prompt"))
+                    .isInstanceOfSatisfying(LlmResponseException.class, error -> {
+                        assertThat(error.isRetryable()).isFalse();
+                        assertThat(error.isProviderFailure()).isTrue();
+                        assertThat(error.getMessage()).contains("hết credit");
+                    });
+            assertThat(seenAuthHeaders).containsExactly("Bearer k1", "Bearer k2");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void failsOverOn401AndQuota403ButNotOnNonQuota403() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        java.util.List<String> seenAuthHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger status = new java.util.concurrent.atomic.AtomicInteger(401);
+        AtomicReference<String> errorBody = new AtomicReference<>("{\"error\":{\"message\":\"Invalid key\"}}");
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            seenAuthHeaders.add(auth);
+            if ("Bearer bad-key".equals(auth)) {
+                byte[] bytes = errorBody.get().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status.get(), bytes.length);
+                exchange.getResponseBody().write(bytes);
+            } else {
+                byte[] bytes = "{\"choices\":[{\"message\":{\"content\":\"recovered\"}}]}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            OpenAiLlmClient authClient = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5), endpoint);
+            authClient.setApiKeys(java.util.List.of("bad-key", "good-key"));
+            assertThat(authClient.complete("401-test")).isEqualTo("recovered");
+            assertThat(seenAuthHeaders).containsExactly("Bearer bad-key", "Bearer good-key");
+
+            seenAuthHeaders.clear();
+            status.set(403);
+            errorBody.set("{\"error\":{\"message\":\"Project spend limit reached\"}}");
+            OpenAiLlmClient quota403Client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5), endpoint);
+            quota403Client.setApiKeys(java.util.List.of("bad-key", "good-key"));
+            assertThat(quota403Client.complete("403-quota")).isEqualTo("recovered");
+            assertThat(seenAuthHeaders).containsExactly("Bearer bad-key", "Bearer good-key");
+
+            seenAuthHeaders.clear();
+            errorBody.set("{\"error\":{\"message\":\"Model access denied\"}}");
+            OpenAiLlmClient denied403Client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "init-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5), endpoint);
+            denied403Client.setApiKeys(java.util.List.of("bad-key", "good-key"));
+            assertThatThrownBy(() -> denied403Client.complete("403-non-quota"))
+                    .isInstanceOfSatisfying(LlmResponseException.class, error -> assertThat(error.isRetryable()).isFalse());
+            assertThat(seenAuthHeaders).containsExactly("Bearer bad-key");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void structuredRateLimitMentioningBudgetOrCreditRemainsRetryable() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] bytes = "{\"error\":{\"message\":\"Rate limit budget exceeded for this minute, credit resets soon\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(429, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        try {
+            OpenAiLlmClient client = new OpenAiLlmClient(objectMapper, HttpClient.newHttpClient(), "single-key",
+                    "gpt-4o-mini", 0.3, 1000, Duration.ofSeconds(5),
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()));
+
+            assertThatThrownBy(() -> client.complete("rate-limit"))
+                    .isInstanceOfSatisfying(LlmResponseException.class, error -> {
+                        assertThat(error.isRetryable()).isTrue();
+                        assertThat(error.isProviderFailure()).isTrue();
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
 }

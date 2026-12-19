@@ -44,8 +44,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.greytest.repository.ProjectRepository;
 import com.greytest.repository.AuthUserRepository;
+import com.greytest.service.GenerationJobService;
+import com.greytest.service.agent.AIAgentService;
 import com.greytest.service.agent.LlmClient;
 import com.greytest.service.agent.LlmResponseException;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
+import org.slf4j.LoggerFactory;
 
 /** Kiểm thử HTTP → service → PostgreSQL/storage thật; chỉ thay ranh giới provider LLM. */
 @SpringBootTest(properties = {
@@ -75,6 +83,11 @@ class Chapter5PipelineIntegrationTest {
     int snapshotSequence;
     final List<Long> projectIds = new ArrayList<>();
     final List<Long> userIds = new ArrayList<>();
+    private final java.util.concurrent.ConcurrentLinkedQueue<String> capturedFailureLogs =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private AppenderBase<ILoggingEvent> failureLogAppender;
+    private Logger jobLogger;
+    private Logger agentLogger;
 
     @DynamicPropertySource
     static void storage(DynamicPropertyRegistry properties) {
@@ -84,6 +97,20 @@ class Chapter5PipelineIntegrationTest {
     @BeforeEach
     void registerUsers(TestInfo info) throws Exception {
         caseName = info.getTestMethod().orElseThrow().getName();
+        capturedFailureLogs.clear();
+        failureLogAppender = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent event) {
+                if (event.getLevel().isGreaterOrEqual(Level.WARN)) {
+                    capturedFailureLogs.add(event.getLoggerName() + ": " + event.getFormattedMessage());
+                }
+            }
+        };
+        failureLogAppender.start();
+        jobLogger = (Logger) LoggerFactory.getLogger(GenerationJobService.class);
+        agentLogger = (Logger) LoggerFactory.getLogger(AIAgentService.class);
+        jobLogger.addAppender(failureLogAppender);
+        agentLogger.addAppender(failureLogAppender);
         provider.reset();
         owner = register();
         other = register();
@@ -91,6 +118,9 @@ class Chapter5PipelineIntegrationTest {
 
     @AfterEach
     void cleanupCommittedFixtures() throws Exception {
+        if (jobLogger != null && failureLogAppender != null) jobLogger.detachAppender(failureLogAppender);
+        if (agentLogger != null && failureLogAppender != null) agentLogger.detachAppender(failureLogAppender);
+        if (failureLogAppender != null) failureLogAppender.stop();
         provider.release.countDown();
         awaitWorkersIdle();
         for (long id : projectIds) {
@@ -294,13 +324,16 @@ class Chapter5PipelineIntegrationTest {
         do {
             progress = getJson(id, "generation-progress/" + stage);
             if (List.of("COMPLETED", "FAILED", "PAUSED").contains(progress.path("status").asText())) {
-                assertThat(progress.path("status").asText()).withFailMessage(progress.toPrettyString()).isEqualTo(expected);
+                JsonNode terminal = progress;
+                assertThat(progress.path("status").asText())
+                        .withFailMessage(() -> terminal.toPrettyString() + recentFailureLogs())
+                        .isEqualTo(expected);
                 awaitWorkersIdle();
                 return;
             }
             Thread.sleep(25);
         } while (System.nanoTime() < deadline);
-        throw new AssertionError("Generation timeout: " + progress);
+        throw new AssertionError("Generation timeout: " + progress + recentFailureLogs());
     }
 
     /** Chờ worker gọi provider tối đa 60s để tránh flaky do cold-start/hash classpath trên CI. */
@@ -313,11 +346,17 @@ class Chapter5PipelineIntegrationTest {
             JsonNode progress = json(request(get("/api/projects/" + id + "/generation-progress/" + stage))
                     .andExpect(status().isOk()));
             if (List.of("COMPLETED", "FAILED", "PAUSED").contains(progress.path("status").asText())) {
-                throw new AssertionError("Generation finished before entering provider: " + progress.toPrettyString());
+                throw new AssertionError("Generation finished before entering provider: "
+                        + progress.toPrettyString() + recentFailureLogs());
             }
         }
         throw new AssertionError("Timed out waiting for provider entry: "
-                + getJson(id, "generation-progress/" + stage).toPrettyString());
+                + getJson(id, "generation-progress/" + stage).toPrettyString() + recentFailureLogs());
+    }
+
+    private String recentFailureLogs() {
+        if (capturedFailureLogs.isEmpty()) return "";
+        return "\nCaptured WARN/ERROR logs:\n" + String.join("\n", capturedFailureLogs);
     }
 
     private void awaitWorkersIdle() throws Exception {

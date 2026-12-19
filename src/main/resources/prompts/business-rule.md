@@ -37,6 +37,7 @@ Rules:
 - Do not use a `STMT-*` anchor for behavior that belongs to a decision, and do not use method-level rules to replace any required decision rule.
 - For each decision rule, set branch_id to the decision id such as `IF-1`, `SWITCH-1`, `TERNARY-1`, `FOR-1`, `OPTIONAL-1`, `TRY-1`, or `GUARD-1`; never copy an outcome suffix into branch_id.
 - One rule must express the complete source-proven business constraint or processing decision and summarize all observable outcomes of that decision.
+- When a control-flow decision sits inside an enclosing loop or outer branch (for example an `IF` inside a `FOR`/`WHILE` loop), state that enclosing context concisely in the `"Khi <tình huống>, ..."` clause so the rule reads cleanly on its own without inventing rule codes like `BR-004`.
 - Do not create a separate rule whose only meaning is that processing continues, a condition is false, or validation passed. Those are test outcomes, not independent Business Rules.
 - For each decision id, return at most one rule item. If a decision has validation, state transition, persistence, or other observable facets, combine them into that single rule description; never return two items with the same decision id.
 - Do not omit, duplicate, or invent decision ids.
