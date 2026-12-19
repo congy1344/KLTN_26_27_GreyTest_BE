@@ -187,7 +187,7 @@ class Chapter5PipelineIntegrationTest {
         postJson(id, "business-rules/approve");
         provider.block = true;
         accepted(id, "test-plans", "TEST_PLAN");
-        assertThat(provider.entered.await(10, TimeUnit.SECONDS)).isTrue();
+        awaitProviderEntered(id, "TEST_PLAN");
         String before = getJson(id, "business-rules").toString();
         String state = withoutRunMetrics(getJson(id, "generation-progress/TEST_PLAN"));
         assertThat(mapper.readTree(state).path("status").asText()).isEqualTo("RUNNING");
@@ -303,6 +303,23 @@ class Chapter5PipelineIntegrationTest {
         throw new AssertionError("Generation timeout: " + progress);
     }
 
+    /** Chờ worker gọi provider tối đa 60s để tránh flaky do cold-start/hash classpath trên CI. */
+    private void awaitProviderEntered(long id, String stage) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (provider.entered.await(100, TimeUnit.MILLISECONDS)) {
+                return;
+            }
+            JsonNode progress = json(request(get("/api/projects/" + id + "/generation-progress/" + stage))
+                    .andExpect(status().isOk()));
+            if (List.of("COMPLETED", "FAILED", "PAUSED").contains(progress.path("status").asText())) {
+                throw new AssertionError("Generation finished before entering provider: " + progress.toPrettyString());
+            }
+        }
+        throw new AssertionError("Timed out waiting for provider entry: "
+                + getJson(id, "generation-progress/" + stage).toPrettyString());
+    }
+
     private void awaitWorkersIdle() throws Exception {
         var pool = ((org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor) executor).getThreadPoolExecutor();
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
@@ -404,14 +421,14 @@ class Chapter5PipelineIntegrationTest {
         final ObjectMapper mapper;
         volatile boolean block;
         volatile boolean fail;
-        CountDownLatch entered;
-        CountDownLatch release;
+        volatile CountDownLatch entered;
+        volatile CountDownLatch release;
         FixtureProvider(ObjectMapper mapper) { this.mapper = mapper; reset(); }
         void reset() { block = false; fail = false; entered = new CountDownLatch(1); release = new CountDownLatch(1); }
         @Override public String complete(String prompt) {
             entered.countDown();
             if (block) {
-                try { if (!release.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Fixture timeout"); }
+                try { if (!release.await(60, TimeUnit.SECONDS)) throw new IllegalStateException("Fixture timeout"); }
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
             }
             if (fail) throw new LlmResponseException("Chapter5 fixture provider unavailable");

@@ -50,6 +50,7 @@ Rules:
 - For SWITCH, include every supported case mapping and default behavior in the same rule when source proves them.
 - For a normal Java enum/string SWITCH, never describe null as reaching the default branch. A null selector throws `NullPointerException` before case matching unless source explicitly handles null first.
 - For loops, describe the source-proven collection/range processing behavior, including empty/skip behavior when applicable; do not merely say that a loop executes.
+- When a control-flow decision sits inside an enclosing loop or outer branch (for example an `IF` inside a `FOR`/`WHILE` loop), state that enclosing context concisely in the `"Khi <tình huống>, ..."` clause so the rule reads cleanly on its own without inventing rule codes like `BR-004`.
 - Do not create a separate rule whose only meaning is that processing continues, a condition is false, or validation passed. Those are test outcomes, not independent Business Rules.
 - For each decision id, return at most one rule item. If a decision has validation, state transition, persistence, or other observable facets, combine them into that single rule description; never return two items with the same decision id.
 - Do not omit, duplicate, or invent decision ids.
