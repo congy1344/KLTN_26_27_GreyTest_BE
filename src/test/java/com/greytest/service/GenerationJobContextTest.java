@@ -143,4 +143,82 @@ class GenerationJobContextTest {
             executor.shutdown();
         }
     }
+
+    @Test
+    void nestedMemoizeWithCollidingHashKeysDoesNotThrowRecursiveUpdate() {
+        record CollidingKey(String name) {
+            @Override public int hashCode() { return 42; }
+        }
+        AtomicInteger outerLoads = new AtomicInteger();
+        AtomicInteger innerLoads = new AtomicInteger();
+        GenerationJobContext.bind(42L, ignored -> { });
+        String first = GenerationJobContext.memoize(new CollidingKey("outer"), () -> {
+            outerLoads.incrementAndGet();
+            String inner = GenerationJobContext.memoize(new CollidingKey("inner"), () -> {
+                innerLoads.incrementAndGet();
+                return "inner-value";
+            });
+            return inner + "+outer";
+        });
+        assertThat(first).isEqualTo("inner-value+outer");
+        assertThat(GenerationJobContext.memoize(new CollidingKey("outer"), () -> "reloaded")).isEqualTo("inner-value+outer");
+        assertThat(GenerationJobContext.memoize(new CollidingKey("inner"), () -> "reloaded")).isEqualTo("inner-value");
+        assertThat(outerLoads.get()).isEqualTo(1);
+        assertThat(innerLoads.get()).isEqualTo(1);
+    }
+
+    @Test
+    void memoizeFailureUnblocksWaitersAndAllowsSubsequentRetry() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        var loaderEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseLoader = new java.util.concurrent.CountDownLatch(1);
+        GenerationJobContext.bind(42L, ignored -> { });
+        var first = CompletableFuture.supplyAsync(GenerationJobContext.wrap(() ->
+                GenerationJobContext.memoize("flaky", () -> {
+                    attempts.incrementAndGet();
+                    loaderEntered.countDown();
+                    try {
+                        if (!releaseLoader.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                            throw new AssertionError("Timed out waiting to release loader");
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    }
+                    throw new IllegalStateException("transient failure");
+                })));
+        assertThat(loaderEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var waiter = CompletableFuture.supplyAsync(GenerationJobContext.wrap(() ->
+                GenerationJobContext.memoize("flaky", () -> {
+                    attempts.incrementAndGet();
+                    return "should-not-run";
+                })));
+        // Đợi ngắn để waiter vào nhánh chờ existing.future().join() rồi mới giải phóng loader gây lỗi.
+        Thread.sleep(50);
+        releaseLoader.countDown();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                first.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("transient failure");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                waiter.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("transient failure");
+        assertThat(attempts.get()).isEqualTo(1);
+        assertThat(GenerationJobContext.memoize("flaky", () -> {
+            attempts.incrementAndGet();
+            return "recovered";
+        })).isEqualTo("recovered");
+        assertThat(attempts.get()).isEqualTo(2);
+    }
+
+    @Test
+    void sameKeyReentrantMemoizeFailsFastInsteadOfDeadlocking() {
+        GenerationJobContext.bind(42L, ignored -> { });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                GenerationJobContext.memoize("self", () ->
+                        GenerationJobContext.memoize("self", () -> "inner")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Recursive memoize");
+    }
 }

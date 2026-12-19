@@ -4,6 +4,8 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import com.greytest.service.agent.LlmResponseException;
@@ -20,6 +22,8 @@ public final class GenerationJobContext {
     private static final ThreadLocal<JobMetrics> METRICS = new ThreadLocal<>();
     private static final ThreadLocal<Map<Long, java.nio.file.Path>> PROJECT_WORKSPACES = new ThreadLocal<>();
     private static final Object REPAIR_QUOTA_EXHAUSTED = new Object();
+    private static final Object IN_FLIGHT_KEY = new Object();
+    private record InFlight(CompletableFuture<Object> future, Thread owner) { }
 
     public static void markRepairQuotaExhausted() {
         Map<Object, Object> inputs = JOB_INPUTS.get();
@@ -52,7 +56,47 @@ public final class GenerationJobContext {
     @SuppressWarnings("unchecked")
     public static <T> T memoize(Object key, Supplier<T> loader) {
         Map<Object, Object> inputs = JOB_INPUTS.get();
-        return inputs == null ? loader.get() : (T) inputs.computeIfAbsent(key, ignored -> loader.get());
+        if (inputs == null) return loader.get();
+        Object cached = inputs.get(key);
+        if (cached != null) return (T) cached;
+
+        // Tránh gọi loader bên trong ConcurrentHashMap.computeIfAbsent vì nested memoize cùng bucket sẽ ném Recursive update.
+        ConcurrentHashMap<Object, InFlight> inFlight =
+                (ConcurrentHashMap<Object, InFlight>) inputs.computeIfAbsent(
+                        IN_FLIGHT_KEY, ignored -> new ConcurrentHashMap<>());
+        InFlight pending = new InFlight(new CompletableFuture<>(), Thread.currentThread());
+        InFlight existing = inFlight.putIfAbsent(key, pending);
+        if (existing != null) {
+            if (existing.owner() == Thread.currentThread()) {
+                throw new IllegalStateException("Recursive memoize for key: " + key);
+            }
+            try {
+                return (T) existing.future().join();
+            } catch (CompletionException exception) {
+                Throwable cause = exception.getCause();
+                if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error error) throw error;
+                throw exception;
+            }
+        }
+        try {
+            Object afterPut = inputs.get(key);
+            if (afterPut != null) {
+                pending.future().complete(afterPut);
+                return (T) afterPut;
+            }
+            T value = loader.get();
+            if (value != null) {
+                inputs.put(key, value);
+            }
+            pending.future().complete(value);
+            return value;
+        } catch (Throwable failure) {
+            pending.future().completeExceptionally(failure);
+            throw failure;
+        } finally {
+            inFlight.remove(key, pending);
+        }
     }
 
     public static Long actorUserId() {
