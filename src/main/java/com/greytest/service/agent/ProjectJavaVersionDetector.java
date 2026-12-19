@@ -56,6 +56,24 @@ public class ProjectJavaVersionDetector {
         this.projects = projects;
     }
 
+    /** Kiểm tra nhanh build file có khai báo thư viện unit test (JUnit / Mockito / spring-boot-starter-test) không. */
+    public boolean hasTestDependency(Path snapshot) {
+        if (snapshot == null) return true;
+        Path root = snapshot.toAbsolutePath().normalize();
+        List<Path> builds = buildFiles(root);
+        if (builds.isEmpty()) return true;
+        for (Path buildFile : builds) {
+            String lower = readBuildSource(buildFile).orElse("").toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("spring-boot-starter-test") || lower.contains("junit-jupiter")
+                    || lower.contains("org.junit") || lower.contains("junit:junit")
+                    || lower.contains("mockito") || lower.contains("testng")
+                    || lower.matches("(?s).*<artifactid>\\s*junit\\s*</artifactid>.*")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Trả về Java version hiệu lực trong build file gần root nhất.
      * Nếu project chưa có storage hoặc build file không khai báo version thì trả empty.

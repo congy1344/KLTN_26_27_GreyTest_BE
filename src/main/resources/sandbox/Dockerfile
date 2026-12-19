@@ -1,5 +1,18 @@
 ARG JAVA_VERSION=17
 FROM maven:3.9-eclipse-temurin-${JAVA_VERSION}
+ARG GRADLE_VERSION=8.10.2
+ARG GRADLE_SHA256=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26
+
+LABEL org.greytest.sandbox.gradle="${GRADLE_VERSION}"
+
+# Cài sẵn Gradle dự phòng cho dự án không có gradlew; ưu tiên gradlew của project nếu tồn tại.
+RUN mkdir -p /opt/gradle && \
+    curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip && \
+    echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c - && \
+    (cd /opt/gradle && jar xf /tmp/gradle.zip) && \
+    rm -f /tmp/gradle.zip && \
+    chmod +x "/opt/gradle/gradle-${GRADLE_VERSION}/bin/gradle" && \
+    ln -s "/opt/gradle/gradle-${GRADLE_VERSION}/bin/gradle" /usr/local/bin/gradle
 
 # Thiết lập user greytest chuyên biệt (UID 1000, GID 1000)
 # Không cấp sudo, không cho phép nâng quyền

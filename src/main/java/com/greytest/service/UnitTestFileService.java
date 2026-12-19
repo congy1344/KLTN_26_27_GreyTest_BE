@@ -616,10 +616,16 @@ public class UnitTestFileService {
                 if errorlevel 1 exit /b 1
 
                 if exist "..\\pom.xml" (
-                  echo [GreyTest] Phát hiện module con của dự án Maven multi-module. Đang cài đặt parent POM vào local repository...
+                  for %%%%M in ("!GT_SRC_DIR!") do set "GT_MODULE_NAME=%%%%~nxM"
+                  echo [GreyTest] Phát hiện module con của dự án Maven multi-module [!GT_MODULE_NAME!]. Đang cài đặt parent POM và module phụ thuộc...
                   pushd ".."
-                  call "!MAVEN_COMMAND!" -N install -DskipTests
+                  call "!MAVEN_COMMAND!" -pl "!GT_MODULE_NAME!" -am -DskipTests -Dmaven.test.skip=true install %%*
                   set "GT_PARENT_EXIT=!ERRORLEVEL!"
+                  if not "!GT_PARENT_EXIT!"=="0" (
+                    echo [GreyTest] Thử cài đặt chỉ parent POM ^(-N^)...
+                    call "!MAVEN_COMMAND!" -N install -DskipTests %%*
+                    set "GT_PARENT_EXIT=!ERRORLEVEL!"
+                  )
                   popd
                   if not "!GT_PARENT_EXIT!"=="0" (
                     echo [GreyTest] ERROR: Maven parent POM installation failed. Review the Maven output above.
@@ -901,8 +907,9 @@ public class UnitTestFileService {
                 %6$s
 
                 if [ -f "../pom.xml" ] && [ "$build_kind" = "maven" ] && [ "${GREYTEST_FAST_RERUN:-}" != "1" ]; then
-                  echo "[GreyTest] Phát hiện module con. Đang cài đặt parent POM vào Maven local repository..."
-                  (cd .. && run_maven -N install -DskipTests) || {
+                  module_name="$(basename "$PWD")"
+                  echo "[GreyTest] Phát hiện module con ($module_name). Đang cài đặt parent POM và module phụ thuộc vào Maven local repository..."
+                  (cd .. && (run_maven -pl "$module_name" -am -DskipTests -Dmaven.test.skip=true install "$@" || run_maven -N install -DskipTests "$@")) || {
                     echo "[GreyTest] ERROR: Maven parent POM installation failed. Review the Maven output above."
                     exit 1
                   }

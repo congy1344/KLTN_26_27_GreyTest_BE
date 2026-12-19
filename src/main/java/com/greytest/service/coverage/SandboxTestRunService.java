@@ -339,7 +339,7 @@ public class SandboxTestRunService {
                 return;
             }
             announce(projectId, "Đã loại " + count + " Unit Test không biên dịch được. Đang xác minh lại phần còn lại...");
-            current = attempt(sandbox, true, Files.isRegularFile(exportedModule(sandbox).resolve("pom.xml")), true);
+            current = attempt(sandbox, true, true, true);
             requireVerified(current);
         }
         long runtimeErrors = technicalErrors(current.failures()).stream()
@@ -585,7 +585,7 @@ public class SandboxTestRunService {
     }
 
     private Outcome attempt(Sandbox sandbox, boolean fast) {
-        return attempt(sandbox, fast, fast && Files.isRegularFile(exportedModule(sandbox).resolve("pom.xml")));
+        return attempt(sandbox, fast, fast);
     }
 
     private Outcome attempt(Sandbox sandbox, boolean fast, boolean offline) {
@@ -614,9 +614,16 @@ public class SandboxTestRunService {
             Path surefire = work.resolve("surefire-reports");
             Files.deleteIfExists(report);
             deleteTree(surefire);
-            docker.run(List.of("cp", container + ":" + workdir + "/target/surefire-reports", surefire.toString()), dockerLog);
+            boolean hasSurefire = docker.run(List.of("cp", container + ":" + workdir + "/target/surefire-reports", surefire.toString()), dockerLog).exitCode() == 0;
+            if (!hasSurefire) {
+                docker.run(List.of("cp", container + ":" + workdir + "/build/test-results/test", surefire.toString()), dockerLog);
+            }
             boolean hasReport = docker.run(List.of("cp", container + ":" + workdir + "/target/site/jacoco/jacoco.xml",
                     report.toString()), dockerLog).exitCode() == 0 && Files.isRegularFile(report);
+            if (!hasReport) {
+                hasReport = docker.run(List.of("cp", container + ":" + workdir + "/build/reports/jacoco/test/jacocoTestReport.xml",
+                        report.toString()), dockerLog).exitCode() == 0 && Files.isRegularFile(report);
+            }
             if (!hasReport) return withoutCoverage(log, surefire, workdir, exportedArchive);
             int[] counts = surefireCounts(surefire);
             byte[] xml = Files.readAllBytes(report);
@@ -699,12 +706,22 @@ public class SandboxTestRunService {
         sandbox.generatedFiles().addAll(files);
     }
 
+    private static final String SANDBOX_GRADLE_VERSION = "8.10.2";
+
     /** Image sandbox không có trên registry: tự build một lần từ Dockerfile đi kèm ứng dụng. */
     private void ensureImage(String image, Path work, Path log) throws IOException {
         if (!image.startsWith("greytest-sandbox:")) return;
         synchronized (IMAGE_LOCK) {
             try {
-                if (docker.run(List.of("image", "inspect", image), work.resolve("image-inspect.log")).exitCode() == 0) return;
+                Path inspectLog = work.resolve("image-inspect.log");
+                Files.deleteIfExists(inspectLog);
+                int status = docker.run(List.of("image", "inspect", "--format",
+                        "{{index .Config.Labels \"org.greytest.sandbox.gradle\"}}", image), inspectLog).exitCode();
+                if (status == 0) {
+                    if (!Files.isRegularFile(inspectLog)) return;
+                    String label = Files.readString(inspectLog, StandardCharsets.UTF_8).trim();
+                    if (label.contains(SANDBOX_GRADLE_VERSION)) return;
+                }
             } catch (IOException unavailable) {
                 throw new IOException("Docker không khả dụng.", unavailable);
             }
@@ -796,6 +813,13 @@ public class SandboxTestRunService {
         return sandbox.root().resolve(sandbox.workdir().substring("/work".length()).replaceFirst("^/", ""));
     }
 
+    private static boolean isGradleModule(Sandbox sandbox) {
+        Path module = exportedModule(sandbox);
+        return !Files.isRegularFile(module.resolve("pom.xml"))
+                && (Files.isRegularFile(module.resolve("build.gradle"))
+                        || Files.isRegularFile(module.resolve("build.gradle.kts")));
+    }
+
     private void execute(Sandbox sandbox, boolean fast, boolean offline, Path log) throws IOException {
         Files.writeString(log, "");
         long startTime = System.currentTimeMillis();
@@ -813,10 +837,21 @@ public class SandboxTestRunService {
 
         // Image maven:* đặt MAVEN_CONFIG=/root/.m2; mvnw của project chèn biến này vào làm tham số → "Unknown lifecycle phase /root/.m2".
         // Truyền cùng cờ build cho compile sớm và chạy test; không nội suy vào lệnh shell.
+        boolean gradle = isGradleModule(sandbox);
         List<String> command = new ArrayList<>(List.of("exec", "-w", sandbox.workdir(), "-e", "MAVEN_CONFIG=", "-e", "MAVEN_ARGS=" + mavenArgs));
+        if (gradle) {
+            String cacheHome = image(sandbox.projectId()).startsWith("greytest-sandbox") ? "/home/greytest/.m2" : "/home/ubuntu/.m2";
+            command.addAll(List.of("-e", "GRADLE_USER_HOME=" + cacheHome + "/.gradle"));
+        }
         if (fast) command.addAll(List.of("-e", "GREYTEST_FAST_RERUN=1"));
-        command.addAll(List.of(sandbox.container(), "sh", "./run-greytest-coverage.sh", "-B", "-ntp"));
-        if (offline) command.add("-o");
+        command.addAll(List.of(sandbox.container(), "sh", "./run-greytest-coverage.sh"));
+        if (gradle) {
+            command.addAll(List.of("--no-daemon", "--console=plain"));
+            if (offline) command.add("--offline");
+        } else {
+            command.addAll(List.of("-B", "-ntp"));
+            if (offline) command.add("-o");
+        }
         int exit = docker.run(command, log).exitCode();
         long duration = System.currentTimeMillis() - startTime;
         recordSecurityAudit("TEST_EXECUTION_FINISHED", sandbox.projectId(), sandbox.container(),
@@ -825,7 +860,10 @@ public class SandboxTestRunService {
         if (exit == -1) throw new IOException("Chạy test trong sandbox quá thời gian cho phép. " + tail(log));
         String output = Files.readString(log);
         if (offline && exit != 0 && output.contains("offline")
-                && (output.contains("has not been downloaded") || output.contains("has not been previously downloaded"))) {
+                && (output.contains("has not been downloaded")
+                        || output.contains("has not been previously downloaded")
+                        || output.contains("No cached version")
+                        || output.contains("available for offline"))) {
             execute(sandbox, fast, false, log);
         }
     }

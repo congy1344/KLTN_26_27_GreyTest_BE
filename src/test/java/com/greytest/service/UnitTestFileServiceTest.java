@@ -732,4 +732,69 @@ class UnitTestFileServiceTest {
             for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) assertThat(entry.getName()).isNotEqualTo("GREYTEST-SKIPPED-CASES.txt");
         }
     }
+
+    @Test
+    void installsMultiModuleDependenciesWithParentPomFallback() throws Exception {
+        var file = new com.greytest.dto.UnitTestFileDto(
+                "src/test/java/demo/UserServiceTest.java", "UserServiceTest", "demo", 1, List.of("TC-001"),
+                "package demo; class UserServiceTest { @org.junit.jupiter.api.Test void run() { } }");
+        Map<String, String> entries = zipEntries(new UnitTestFileService().createCoverageArchive(List.of(file)));
+
+        assertThat(entries.get("run-greytest-coverage.cmd"))
+                .contains("-pl \"!GT_MODULE_NAME!\" -am -DskipTests -Dmaven.test.skip=true install %*")
+                .contains("-N install -DskipTests %*");
+        assertThat(entries.get("run-greytest-coverage.sh"))
+                .contains("-pl \"$module_name\" -am -DskipTests -Dmaven.test.skip=true install \"$@\"")
+                .contains("run_maven -N install -DskipTests \"$@\"");
+    }
+
+    @org.junit.jupiter.params.provider.CsvSource({"false,false,0", "true,false,0", "true,true,1"})
+    @org.junit.jupiter.params.ParameterizedTest
+    void unixMultiModuleInstallsDependenciesAndFallsBackToParentPom(boolean plFails, boolean parentFails, int expectedExit,
+            @org.junit.jupiter.api.io.TempDir Path workspace) throws Exception {
+        Path shell = Path.of(System.getProperty("os.name").startsWith("Windows")
+                ? "C:/Program Files/Git/bin/bash.exe" : "/bin/sh");
+        Assumptions.assumeTrue(Files.isRegularFile(shell));
+        Path module = workspace.resolve("orders");
+        Files.createDirectories(module);
+        Files.writeString(workspace.resolve("pom.xml"), "<project/>");
+        Files.writeString(module.resolve("pom.xml"), "<project/>");
+        Files.createDirectories(workspace.resolve(".mvn/wrapper"));
+        Files.writeString(workspace.resolve(".mvn/wrapper/maven-wrapper.properties"), "");
+        var file = new com.greytest.dto.UnitTestFileDto("src/test/java/demo/OrderTest.java", "OrderTest", "demo", 1,
+                List.of("TC-1"), "package demo; class OrderTest { @org.junit.jupiter.api.Test void run() {} }");
+        for (var entry : zipEntries(service.createCoverageArchive(List.of(file))).entrySet()) {
+            Path target = module.resolve(entry.getKey());
+            Files.createDirectories(target.getParent());
+            Files.writeString(target, entry.getValue());
+        }
+        Files.writeString(workspace.resolve("mvnw"), """
+                [ "$1" = "-v" ] && exit 0
+                printf '%%s\\n' "$*" >> "%s/maven-calls.txt"
+                if [ "$1" = "-pl" ]; then
+                  [ "%s" != "true" ] || exit 1
+                  exit 0
+                fi
+                if [ "$1" = "-N" ]; then
+                  [ "%s" != "true" ] || exit 1
+                  exit 0
+                fi
+                if [ "$1" = "test-compile" ] || [ "$1" = "clean" ]; then
+                  mkdir -p target/test-classes && touch target/test-classes/OrderTest.class
+                  exit 0
+                fi
+                mkdir -p target/site/jacoco && echo '<report/>' > target/site/jacoco/jacoco.xml
+                """.formatted(workspace.toString().replace('\\', '/'), plFails, parentFails));
+        Process run = new ProcessBuilder(shell.toString(), "run-greytest-coverage.sh", "-B", "-ntp")
+                .directory(module.toFile()).redirectErrorStream(true).start();
+        assertThat(run.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(run.exitValue()).isEqualTo(expectedExit);
+        List<String> calls = Files.readAllLines(workspace.resolve("maven-calls.txt"));
+        assertThat(calls.get(0)).isEqualTo("-pl orders -am -DskipTests -Dmaven.test.skip=true install -B -ntp");
+        if (plFails) {
+            assertThat(calls.get(1)).isEqualTo("-N install -DskipTests -B -ntp");
+        } else {
+            assertThat(calls).noneMatch(line -> line.startsWith("-N "));
+        }
+    }
 }

@@ -1191,6 +1191,64 @@ class SandboxTestRunServiceTest {
                 .doesNotContain("ShopTest#t6", "ShopTest#t7");
     }
 
+    @Test
+    void supportsGradleReportsAndFlagsInSandbox() throws IOException {
+        Files.deleteIfExists(sourceRoot.resolve("pom.xml"));
+        Files.writeString(sourceRoot.resolve("build.gradle"), "plugins { id 'java' }");
+        List<List<String>> gradleCommands = new ArrayList<>();
+        SandboxTestRunService.Docker gradleDocker = (args, log) -> {
+            gradleCommands.add(args);
+            if (args.get(0).equals("exec") && !args.contains("cp") && !args.contains("rm")) {
+                Files.writeString(log, "[GreyTest] SUCCESS: build/reports/jacoco/test/jacocoTestReport.xml\n");
+                return new SandboxTestRunService.Result(0);
+            }
+            if (args.get(0).equals("cp")) {
+                String from = args.get(1), to = args.get(2);
+                if (from.contains("/target/")) return new SandboxTestRunService.Result(1);
+                if (from.endsWith("jacocoTestReport.xml")) {
+                    Files.writeString(Path.of(to), "<report/>");
+                    return new SandboxTestRunService.Result(0);
+                }
+                if (from.endsWith("/build/test-results/test")) {
+                    Files.createDirectories(Path.of(to));
+                    Files.writeString(Path.of(to).resolve("TEST-demo.ShopTest.xml"),
+                            "<testsuite name=\"demo.ShopTest\" tests=\"2\" errors=\"0\" skipped=\"0\" failures=\"0\"></testsuite>");
+                    return new SandboxTestRunService.Result(0);
+                }
+            }
+            return new SandboxTestRunService.Result(0);
+        };
+        SandboxTestRunService gradleService = new SandboxTestRunService(
+                units, projects, coverage, jobs, javaVersions, Runnable::run, gradleDocker);
+
+        gradleService.start(1L, null);
+
+        assertThat(gradleService.state(1L).status()).isEqualTo(Status.SUCCEEDED);
+        assertThat(gradleCommands.stream().filter(cmd -> cmd.get(0).equals("exec") && cmd.contains("./run-greytest-coverage.sh")))
+                .singleElement().satisfies(cmd -> assertThat(cmd)
+                        .contains("GRADLE_USER_HOME=/home/greytest/.m2/.gradle", "--no-daemon", "--console=plain")
+                        .doesNotContain("-B", "-ntp"));
+        verify(coverage).upload(eq(1L), eq(null), any());
+    }
+
+    @Test
+    void runsGradleRepairRerunDisconnectedWithOfflineFlag() throws IOException {
+        Files.deleteIfExists(sourceRoot.resolve("pom.xml"));
+        Files.writeString(sourceRoot.resolve("build.gradle"), "plugins { id 'java' }");
+        producesReport = true;
+        casesPerRun = List.of(errorCase("first"), "");
+        when(units.repairFailing(eq(1L), any())).thenReturn(List.of(new UnitTest()));
+
+        service.start(1L, null, 7L);
+
+        assertThat(service.state(1L).status()).isEqualTo(Status.SUCCEEDED);
+        assertThat(commands.stream().filter(c -> c.get(0).equals("network") && c.get(1).equals("disconnect"))).hasSize(1);
+        var attempts = commands.stream().filter(c -> c.contains("./run-greytest-coverage.sh")).toList();
+        assertThat(attempts).hasSize(2);
+        assertThat(attempts.get(0)).contains("--no-daemon", "--console=plain").doesNotContain("--offline");
+        assertThat(attempts.get(1)).contains("GREYTEST_FAST_RERUN=1", "--no-daemon", "--console=plain", "--offline");
+    }
+
     private void compilationArchive() throws IOException {
         when(units.exportArchive(eq(1L), any())).thenReturn(new UnitTestService.ExportArchive(zip("src/test/java/demo/ShopTest.java", """
                 package demo;

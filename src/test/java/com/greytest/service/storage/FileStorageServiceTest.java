@@ -82,6 +82,70 @@ class FileStorageServiceTest {
     }
 
     @Test
+    void ignoresExcludedDirectoriesWhenExtractingZip() throws IOException {
+        FileStorageService service = new FileStorageService(tmp.toString());
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(bos)) {
+            zos.putNextEntry(new ZipEntry("pom.xml"));
+            zos.write("<project/>".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("target/classes/App.class"));
+            zos.write(new byte[] { 1, 2, 3 });
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry(".git/config"));
+            zos.write("[core]".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("build/libs/app.jar"));
+            zos.write(new byte[] { 4, 5 });
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("src/main/java/demo/build/BuildHelper.java"));
+            zos.write("class BuildHelper {}".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Path dir = service.storeZip(new MockMultipartFile("file", "clean.zip", "application/zip", bos.toByteArray()));
+
+        assertThat(dir.resolve("pom.xml")).isRegularFile();
+        assertThat(dir.resolve("src/main/java/demo/build/BuildHelper.java")).isRegularFile();
+        assertThat(dir.resolve("target")).doesNotExist();
+        assertThat(dir.resolve(".git")).doesNotExist();
+        assertThat(dir.resolve("build")).doesNotExist();
+    }
+
+    @Test
+    void rejectsMalformedZipAsInvalidSource() {
+        FileStorageService service = new FileStorageService(tmp.toString());
+        byte[] validZip = zipOf("pom.xml", "<project><modelVersion>4.0.0</modelVersion></project>");
+        byte[] truncatedZip = java.util.Arrays.copyOf(validZip, validZip.length / 2);
+
+        assertThatThrownBy(() -> service.storeZip(
+                new MockMultipartFile("file", "broken.zip", "application/zip", truncatedZip)))
+                .isInstanceOf(InvalidProjectSourceException.class)
+                .hasMessageContaining("File ZIP không hợp lệ");
+    }
+
+    @Test
+    void rejectsZipWithTooManyEntries() throws IOException {
+        FileStorageService service = new FileStorageService(tmp.toString());
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(bos)) {
+            for (int i = 0; i <= 10_000; i++) {
+                zos.putNextEntry(new ZipEntry("file-" + i + ".txt"));
+                zos.closeEntry();
+            }
+        }
+
+        assertThatThrownBy(() -> service.storeZip(
+                new MockMultipartFile("file", "many.zip", "application/zip", bos.toByteArray())))
+                .isInstanceOf(InvalidProjectSourceException.class)
+                .hasMessageContaining("quá nhiều entry");
+    }
+
+    @Test
     void deleteRemovesDirectory() throws IOException {
         FileStorageService service = new FileStorageService(tmp.toString());
         Path dir = service.storeZip(new MockMultipartFile("file", "app.zip", "application/zip",

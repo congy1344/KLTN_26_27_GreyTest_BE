@@ -317,7 +317,7 @@ public class AnalysisService {
                 projectId, qualifiedNameToIds.values().stream().mapToInt(List::size).sum(),
                 totalMethods, totalEndpoints, totalRelations, totalControllerServiceRelations);
 
-        return resultBuilder.build(project, storedExistingTests);
+        return resultBuilder.build(project, storedExistingTests, sourceDir);
         } finally {
             if (ws != null) {
                 ws.close();
@@ -331,8 +331,24 @@ public class AnalysisService {
     @Transactional(readOnly = true)
     public AnalysisResultDto getAnalysisResult(Long projectId) {
         Project project = findOrThrow(projectId);
-        int existingTestFileCount = countExistingTestFilesIfSourceExists(project);
-        return resultBuilder.build(project, existingTestFileCount);
+        if (project.getStoragePath() == null || project.getStoragePath().isBlank()) {
+            return resultBuilder.build(project, 0, null);
+        }
+        StorageWorkspace ws = storageWorkspaceService != null && Boolean.TRUE.equals(project.getStorageEncrypted())
+                ? storageWorkspaceService.acquireWorkspace(project) : null;
+        try {
+            Path sourceDir = ws != null ? ws.getPath() : Path.of(project.getStoragePath());
+            if (!Files.isDirectory(sourceDir)) {
+                log.warn("Bỏ qua đếm existing tests vì không còn thư mục source của project {} tại {}",
+                        project.getId(), sourceDir);
+                return resultBuilder.build(project, 0, null);
+            }
+            return resultBuilder.build(project, parserHelper.countExistingTestFiles(sourceDir), sourceDir);
+        } finally {
+            if (ws != null) {
+                ws.close();
+            }
+        }
     }
 
     // ─── Private helpers ───────────────────────────────────────
@@ -361,27 +377,6 @@ public class AnalysisService {
         existingTestService.deleteByProjectId(projectId);
         classRepository.deleteByProjectId(projectId);
         classRepository.flush();
-    }
-
-    private int countExistingTestFilesIfSourceExists(Project project) {
-        if (project.getStoragePath() == null || project.getStoragePath().isBlank()) {
-            return 0;
-        }
-        StorageWorkspace ws = storageWorkspaceService != null && Boolean.TRUE.equals(project.getStorageEncrypted())
-                ? storageWorkspaceService.acquireWorkspace(project) : null;
-        try {
-            Path sourceDir = ws != null ? ws.getPath() : Path.of(project.getStoragePath());
-            if (!Files.isDirectory(sourceDir)) {
-                log.warn("Bỏ qua đếm existing tests vì không còn thư mục source của project {} tại {}",
-                        project.getId(), sourceDir);
-                return 0;
-            }
-            return parserHelper.countExistingTestFiles(sourceDir);
-        } finally {
-            if (ws != null) {
-                ws.close();
-            }
-        }
     }
 
     private void saveAnnotations(Long projectId, Long classId, Long methodId,

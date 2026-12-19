@@ -294,4 +294,42 @@ class AnalysisServiceTest {
                 }
                 """);
     }
+
+    @Test
+    void reportsPreflightWarningsForUnsupportedJavaMissingTestDependencyAndMissingService(@TempDir Path sourceDir)
+            throws IOException {
+        Files.writeString(sourceDir.resolve("pom.xml"), """
+                <project>
+                  <properties><java.version>23</java.version></properties>
+                  <dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies>
+                </project>
+                """);
+        Files.createDirectories(sourceDir.resolve("src/main/java/demo"));
+        Files.writeString(sourceDir.resolve("src/main/java/demo/DemoController.java"), """
+                package demo;
+                import org.springframework.web.bind.annotation.GetMapping;
+                import org.springframework.web.bind.annotation.RestController;
+                @RestController class DemoController {
+                    @GetMapping("/ping") String ping() { return "ok"; }
+                }
+                """);
+        Project project = project(sourceDir);
+        AnalysisResultBuilder builder = new AnalysisResultBuilder(
+                classRepository, methodRepository, endpointRepository,
+                relationRepository, controllerServiceRelationRepository,
+                annotationRepository, new AnalysisMapper());
+        builder.setJavaVersionDetector(new com.greytest.service.agent.ProjectJavaVersionDetector(projectRepository));
+        buildService(project);
+        AnalysisService withDetector = new AnalysisService(
+                projectRepository, classRepository, methodRepository, endpointRepository,
+                relationRepository, controllerServiceRelationRepository, annotationRepository,
+                new JavaParserHelper(), builder, existingTestService, businessRuleRepository, coverageReportRepository);
+
+        var result = withDetector.analyze(1L);
+
+        assertThat(result.preflightWarnings()).hasSize(3)
+                .anyMatch(w -> w.contains("@Service"))
+                .anyMatch(w -> w.contains("Java 23"))
+                .anyMatch(w -> w.contains("spring-boot-starter-test"));
+    }
 }

@@ -1,13 +1,17 @@
 package com.greytest.service.storage;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Comparator;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipInputStream;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +30,13 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Service
 public class FileStorageService {
+
+    private static final Set<String> ALWAYS_EXCLUDED_DIRS = Set.of(
+            ".git", ".idea", ".gradle", "node_modules", "generated-sources", "generated-test-sources");
+    private static final Set<String> BUILD_OUTPUT_DIRS = Set.of("target", "build", "out");
+    private static final int MAX_ZIP_ENTRIES = 10_000;
+    private static final long MAX_ZIP_ENTRY_BYTES = 50L * 1024 * 1024;
+    private static final long MAX_ZIP_TOTAL_BYTES = 200L * 1024 * 1024;
 
     private final Path projectsRoot;
 
@@ -49,9 +60,18 @@ public class FileStorageService {
         Path dir = createProjectDir();
         try (ZipInputStream zis = new ZipInputStream(file.getInputStream())) {
             ZipEntry entry;
+            int entryCount = 0;
+            long totalBytes = 0;
             while ((entry = zis.getNextEntry()) != null) {
-                extractEntry(zis, entry, dir);
+                if (++entryCount > MAX_ZIP_ENTRIES) {
+                    throw new InvalidProjectSourceException("File ZIP chứa quá nhiều entry");
+                }
+                totalBytes = extractEntry(zis, entry, dir, totalBytes);
             }
+        } catch (ZipException | EOFException | IllegalArgumentException e) {
+            delete(dir);
+            throw new InvalidProjectSourceException(
+                    "File ZIP không hợp lệ (file bị hỏng hoặc chứa tên file không phải UTF-8): " + e.getMessage());
         } catch (IOException e) {
             delete(dir);
             throw new StorageException("Không giải nén được file ZIP", e);
@@ -95,7 +115,7 @@ public class FileStorageService {
         return entryName.replace('\\', '/');
     }
 
-    private void extractEntry(ZipInputStream zis, ZipEntry entry, Path dir) throws IOException {
+    private long extractEntry(ZipInputStream zis, ZipEntry entry, Path dir, long totalBytes) throws IOException {
         String normalizedName = normalizeZipEntryName(entry.getName());
         boolean directory = entry.isDirectory() || normalizedName.endsWith("/");
         // Chống zip-slip: entry không được trỏ ra ngoài thư mục đích
@@ -103,12 +123,47 @@ public class FileStorageService {
         if (!target.startsWith(dir) || (!directory && target.equals(dir))) {
             throw new InvalidProjectSourceException("File ZIP chứa đường dẫn không hợp lệ: " + entry.getName());
         }
+        boolean excluded = isExcludedPath(dir.relativize(target));
         if (directory) {
-            Files.createDirectories(target);
-        } else {
+            if (!excluded) {
+                Files.createDirectories(target);
+            }
+        } else if (!excluded) {
             Files.createDirectories(target.getParent());
-            Files.copy(zis, target, StandardCopyOption.REPLACE_EXISTING);
         }
+        long entryBytes = 0;
+        byte[] buffer = new byte[8192];
+        try (OutputStream output = excluded || directory
+                ? OutputStream.nullOutputStream()
+                : Files.newOutputStream(target)) {
+            int read;
+            while ((read = zis.read(buffer)) != -1) {
+                entryBytes += read;
+                totalBytes += read;
+                if (entryBytes > MAX_ZIP_ENTRY_BYTES || totalBytes > MAX_ZIP_TOTAL_BYTES) {
+                    throw new InvalidProjectSourceException("File ZIP vượt quá giới hạn kích thước cho phép");
+                }
+                output.write(buffer, 0, read);
+            }
+        }
+        return totalBytes;
+    }
+
+    private static boolean isExcludedPath(Path relativePath) {
+        boolean underSrc = false;
+        for (Path segment : relativePath) {
+            String name = segment.toString();
+            if (ALWAYS_EXCLUDED_DIRS.contains(name)) {
+                return true;
+            }
+            if (!underSrc && BUILD_OUTPUT_DIRS.contains(name)) {
+                return true;
+            }
+            if ("src".equals(name)) {
+                underSrc = true;
+            }
+        }
+        return false;
     }
 
     private void deleteQuietly(Path path) {

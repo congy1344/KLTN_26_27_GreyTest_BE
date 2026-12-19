@@ -1,5 +1,7 @@
 package com.greytest.service.analysis;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -36,6 +38,12 @@ class AnalysisResultBuilder {
     private final ControllerServiceRelationRepository controllerServiceRelationRepository;
     private final RelevantAnnotationRepository annotationRepository;
     private final AnalysisMapper mapper;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.greytest.service.agent.ProjectJavaVersionDetector javaVersionDetector;
+
+    void setJavaVersionDetector(com.greytest.service.agent.ProjectJavaVersionDetector javaVersionDetector) {
+        this.javaVersionDetector = javaVersionDetector;
+    }
 
     AnalysisResultBuilder(
             JavaClassRepository classRepository,
@@ -55,6 +63,10 @@ class AnalysisResultBuilder {
     }
 
     AnalysisResultDto build(Project project, int existingTestFileCount) {
+        return build(project, existingTestFileCount, null);
+    }
+
+    AnalysisResultDto build(Project project, int existingTestFileCount, Path sourceDir) {
         List<JavaClass> classes = classRepository.findByProjectId(project.getId());
         List<Endpoint> allEndpoints = new ArrayList<>();
         List<JavaClassDto> classDtos = new ArrayList<>();
@@ -83,6 +95,7 @@ class AnalysisResultBuilder {
         List<ServiceRelationDto> relationDtos = buildRelations(project, classes);
         List<ControllerServiceRelationDto> controllerServiceRelationDtos =
                 buildControllerServiceRelations(project, classes);
+        List<String> preflightWarnings = buildPreflightWarnings(classes, sourceDir);
         return new AnalysisResultDto(
                 project.getId(), project.getName(), project.getStatus().name(),
                 classes.size(), totalMethods, allEndpoints.size(), relationDtos.size(),
@@ -91,7 +104,30 @@ class AnalysisResultBuilder {
                 safeInt(project.getParsedProductionFiles()),
                 safeInt(project.getFailedParseFiles()),
                 project.getFailedParseFilePaths() != null ? project.getFailedParseFilePaths() : List.of(),
-                classDtos, relationDtos, controllerServiceRelationDtos);
+                classDtos, relationDtos, controllerServiceRelationDtos, preflightWarnings);
+    }
+
+    private List<String> buildPreflightWarnings(List<JavaClass> classes, Path sourceDir) {
+        List<String> warnings = new ArrayList<>();
+        if (classes.stream().noneMatch(javaClass -> javaClass.getClassType() == ClassType.SERVICE)) {
+            warnings.add("Không tìm thấy class @Service nào. GreyTest tập trung sinh Business Rule và Unit Test cho tầng Service.");
+        }
+        if (sourceDir != null && Files.isDirectory(sourceDir) && javaVersionDetector != null) {
+            javaVersionDetector.detectSnapshot(sourceDir, List.of()).ifPresent(info -> {
+                String raw = info.version().startsWith("1.") ? info.version().substring(2) : info.version();
+                try {
+                    if (Integer.parseInt(raw) > 21) {
+                        warnings.add("Dự án cấu hình Java " + info.version()
+                                + " (> 21). JavaParser và Docker Sandbox hiện hỗ trợ tốt nhất Java 8–21.");
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            });
+            if (!javaVersionDetector.hasTestDependency(sourceDir)) {
+                warnings.add("Không phát hiện thư viện kiểm thử (spring-boot-starter-test / JUnit / Mockito) trong file build. Unit Test sinh ra có thể không biên dịch được.");
+            }
+        }
+        return List.copyOf(warnings);
     }
 
     private int safeInt(Integer value) {

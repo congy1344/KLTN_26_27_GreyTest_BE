@@ -111,6 +111,7 @@ public class CoverageService {
         this.scopedStatuses = scopedStatuses;
     }
 
+    @Transactional
     public CoverageReportDto upload(Long projectId, String servicePath, MultipartFile file) {
         return upload(projectId, scopeResolver.resolve(projectId, servicePath), file);
     }
